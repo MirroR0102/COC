@@ -1,0 +1,189 @@
+import { useEffect, useState } from 'react'
+import { useNavigate } from 'react-router-dom'
+import {
+  createSession,
+  getScenario,
+  health,
+  listScenarios,
+  listSessions,
+  type HealthInfo,
+  type Scenario,
+  type ScenarioBrief,
+  type SessionSummary,
+} from '../api/client'
+import ScenarioModal from '../components/ScenarioModal'
+import { DEFAULT_CAMPAIGN, DEFAULT_CHARACTER } from '../data/defaults'
+
+function StatusDot({ ok, label }: { ok: boolean | null; label: string }) {
+  return (
+    <span className="badge">
+      <span className={`dot${ok === null ? '' : ok ? ' ok' : ' fail'}`} />
+      {label}
+    </span>
+  )
+}
+
+function formatTime(iso: string | null): string {
+  if (!iso) return ''
+  const d = new Date(iso)
+  const minutes = Math.floor((Date.now() - d.getTime()) / 60000)
+  if (minutes < 1) return '刚刚'
+  if (minutes < 60) return `${minutes} 分钟前`
+  const hours = Math.floor(minutes / 60)
+  if (hours < 24) return `${hours} 小时前`
+  const days = Math.floor(hours / 24)
+  if (days < 30) return `${days} 天前`
+  return d.toLocaleDateString('zh-CN')
+}
+
+export default function Lobby() {
+  const navigate = useNavigate()
+  const [info, setInfo] = useState<HealthInfo | null>(null)
+  const [scenarios, setScenarios] = useState<ScenarioBrief[]>([])
+  const [sessions, setSessions] = useState<SessionSummary[]>([])
+  const [loading, setLoading] = useState(true)
+  const [error, setError] = useState('')
+  const [openId, setOpenId] = useState<string | null>(null)
+  const [detail, setDetail] = useState<Scenario | null>(null)
+  const [starting, setStarting] = useState(false)
+
+  useEffect(() => {
+    health()
+      .then(setInfo)
+      .catch(() => setInfo(null))
+    listScenarios()
+      .then((r) => setScenarios(r.items))
+      .catch((e: Error) => setError(`无法读取剧本库：${e.message}`))
+      .finally(() => setLoading(false))
+    listSessions()
+      .then((r) => setSessions(r.items))
+      .catch(() => setSessions([]))
+  }, [])
+
+  // 打开详情弹窗时按需拉取完整内容
+  useEffect(() => {
+    if (!openId) return
+    setDetail(null)
+    getScenario(openId)
+      .then(setDetail)
+      .catch((e: Error) => setError(`读取剧本失败：${e.message}`))
+  }, [openId])
+
+  const create = async (payload: Parameters<typeof createSession>[0]) => {
+    if (starting) return
+    setStarting(true)
+    setError('')
+    try {
+      const r = await createSession(payload)
+      navigate(`/game/${r.session.id}`)
+    } catch (e) {
+      setError(`开局失败：${(e as Error).message}`)
+      setStarting(false)
+    }
+  }
+
+  const startWithScenario = (sc: Scenario) =>
+    void create({
+      title: sc.title,
+      scenario: sc.title,
+      chapter: sc.era,
+      scenario_id: sc.id,
+      character: DEFAULT_CHARACTER,
+    })
+
+  const startFree = () => void create({ ...DEFAULT_CAMPAIGN, character: DEFAULT_CHARACTER })
+
+  return (
+    <div className="lobby">
+      <div className="lobby-inner fade">
+        <p className="eyebrow">Call of Cthulhu · 第七版</p>
+        <h1 className="title-serif lobby-title">旧日低语</h1>
+        <p className="lobby-sub">AI 守秘人 · 单人跑团</p>
+
+        <div className="lobby-status">
+          <StatusDot ok={info?.llm_ready ?? null} label="大模型" />
+          <StatusDot ok={info?.mysql_ready ?? null} label="档案库" />
+          <StatusDot ok={info?.chroma_ready ?? null} label="记忆" />
+        </div>
+
+        {error && <p className="lobby-error">{error}</p>}
+
+        <div className="ornament">◆</div>
+
+        <h2 className="section-title">剧本库</h2>
+        <div className="scenario-list">
+          {loading && <p className="lobby-hint">正在整理案卷……</p>}
+          {!loading && scenarios.length === 0 && (
+            <p className="lobby-hint">
+              剧本库是空的 —— 先运行 scripts/import_scenarios.py 导入预置剧本。
+            </p>
+          )}
+          {scenarios.map((s) => (
+            <button key={s.id} className="panel scenario-card" onClick={() => setOpenId(s.id)}>
+              <div className="scenario-card-head">
+                <span className="scenario-title title-serif">{s.title}</span>
+                <span className="session-time">{s.era}</span>
+              </div>
+              <p className="scenario-summary">{s.summary}</p>
+              <div className="modal-tags">
+                <span className="tag">{s.players}</span>
+                {s.duration && <span className="tag">{s.duration}</span>}
+                {s.difficulty && <span className="tag">{s.difficulty}</span>}
+                {s.tags.map((t) => (
+                  <span key={t} className="tag tag-ghost">
+                    #{t}
+                  </span>
+                ))}
+              </div>
+            </button>
+          ))}
+        </div>
+
+        <button className="link-btn" onClick={startFree} disabled={starting}>
+          或者：不使用剧本，自由开局
+        </button>
+
+        <div className="ornament">◆</div>
+
+        <h2 className="section-title">调查档案</h2>
+        <div className="session-list">
+          {sessions.length === 0 && (
+            <p className="lobby-hint">档案柜空空如也 —— 从上面挑一个剧本开始吧。</p>
+          )}
+          {sessions.map((s) => (
+            <button
+              key={s.id}
+              className="panel session-card"
+              onClick={() => navigate(`/game/${s.id}`)}
+            >
+              <div>
+                <div className="session-title">{s.title}</div>
+                <div className="session-progress">
+                  {s.character
+                    ? `${s.character.name} · ${s.character.occupation || '调查员'}`
+                    : '未指派调查员'}
+                  {s.chapter ? ` · ${s.chapter}` : ''}
+                </div>
+              </div>
+              <span className="session-time">{formatTime(s.updated_at)}</span>
+            </button>
+          ))}
+        </div>
+
+        <p className="lobby-footnote">
+          「我们生活在被黑暗海洋包围的平静小岛上，但那并非我们旅途的终点。」
+        </p>
+      </div>
+
+      {openId && (
+        <ScenarioModal
+          scenario={detail}
+          loading={!detail}
+          starting={starting}
+          onClose={() => setOpenId(null)}
+          onStart={startWithScenario}
+        />
+      )}
+    </div>
+  )
+}

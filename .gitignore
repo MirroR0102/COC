@@ -1,0 +1,19 @@
+# ── Python ──
+__pycache__/
+*.py[cod]
+backend/.venv/
+backend/.env
+
+# ── 运行时数据（Chroma 向量库）──
+chroma_db/
+backend/chroma_db/
+
+# ── Node ──
+frontend/node_modules/
+frontend/dist/
+
+# ── IDE / 系统 ──
+.vscode/
+.idea/
+Thumbs.db
+.DS_Store
