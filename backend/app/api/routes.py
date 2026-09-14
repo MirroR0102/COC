@@ -14,7 +14,7 @@ from sqlalchemy.orm import Session
 from app.config import get_settings
 from app.db import crud
 from app.db.session import get_db, ping_mysql
-from app.graph.game import build_game_graph
+from app.graph.game import build_game_graph, parse_markers
 from app.llm.providers import llm_available
 from app.vectorstore.store import get_client
 
@@ -150,10 +150,8 @@ def delete_session(session_id: str, db: Session = Depends(get_db)) -> dict:
 
 
 # ═══════════ 跑团单轮 ═══════════
-def _prepare_turn(
-    db: Session, req: TurnRequest
-) -> tuple[str, list[dict[str, str]], dict[str, Any] | None, str | None]:
-    """确定存档 id、读取上下文历史、角色卡与所属剧本（存档不存在时自动新建）。"""
+def _prepare_turn(db: Session, req: TurnRequest) -> dict[str, Any]:
+    """确定存档 id、读取上下文历史、角色卡、所属剧本与持久化状态（存档不存在时自动新建）。"""
     user = crud.ensure_demo_user(db)
     gs = crud.get_session(db, req.session_id) if req.session_id else None
     if gs is None:
@@ -162,22 +160,101 @@ def _prepare_turn(
     else:
         sid = gs.id
 
-    # 上下文优先取库里的历史（前端不传 history 也能保持连贯）
-    stored = crud.recent_messages(db, sid, limit=12)
+    # 上下文优先取库里的历史（前端不传 history 也能保持连贯）；
+    # 理智/战斗结果会以「系统简报」形式回嗂给 KP，保证叙事连贯。
+    stored = crud.recent_messages(db, sid, limit=16)
+    notes: list[str] = []
     if stored:
-        history = [
-            {
-                "role": "user" if m.role == "player" else "assistant",
-                "content": m.content,
-            }
-            for m in stored
-            if m.role in ("player", "kp") and m.content
-        ]
+        history: list[dict[str, str]] = []
+        for m in stored:
+            if m.role == "player" and m.content:
+                history.append({"role": "user", "content": m.content})
+            elif m.role == "kp" and m.content:
+                history.append({"role": "assistant", "content": m.content})
+            elif m.role == "roll" and m.roll_data:
+                r = m.roll_data or {}
+                notes.append(
+                    f"检定：{r.get('skill_name', '技能')} 出目 {r.get('roll')}/{r.get('target')} → {r.get('degree')}"
+                )
+            elif m.role == "san" and m.roll_data:
+                notes.append("理智事件：" + ("；".join((m.roll_data or {}).get("logs") or []) or "理智检定"))
+            elif m.role == "combat" and m.roll_data:
+                notes.append("战斗结算：" + ("；".join((m.roll_data or {}).get("log") or []) or "战斗轮"))
     else:
         history = req.history
 
     character = gs.character.to_dict() if gs.character else None
-    return sid, history, character, gs.scenario_id
+    state_blob = crud.get_state(db, sid)
+    return {
+        "sid": sid,
+        "history": history,
+        "character": character,
+        "scenario_id": gs.scenario_id,
+        "state": state_blob,
+        "character_id": gs.character_id,
+        "notes": notes[-8:],
+    }
+
+
+def _graph_input(ctx: dict[str, Any], action: str) -> dict[str, Any]:
+    """组织 LangGraph 输入（含战斗/状态等持久化字段）。"""
+    state_blob = ctx["state"] or {}
+    return {
+        "session_id": ctx["sid"],
+        "history": ctx["history"],
+        "action": action,
+        "character": ctx["character"],
+        "scenario_id": ctx["scenario_id"],
+        "combat": state_blob.get("combat") or {},
+        "status": state_blob.get("status") or {},
+        "daily_san_loss": int(state_blob.get("daily_san_loss") or 0),
+        "sys_notes": ctx.get("notes") or [],
+    }
+
+
+def _persist_turn(db: Session, ctx: dict[str, Any], state: dict[str, Any]) -> dict[str, Any]:
+    """图跑完后：战斗/状态回库、角色数值回写、事件消息落库；返回给前端的更新包。"""
+    combat = state.get("combat") or {}
+    status = state.get("status") or {}
+    crud.update_state(
+        db,
+        ctx["sid"],
+        {
+            "combat": combat,
+            "status": status,
+            "daily_san_loss": int(state.get("daily_san_loss") or 0),
+        },
+    )
+
+    character = state.get("character") or {}
+    vitals: dict[str, Any] = {}
+    if character:
+        vitals = {
+            "hp": int(character.get("hp") or 0),
+            "hp_max": character.get("hp_max"),
+            "san": int(character.get("san") or 0),
+            "san_max": character.get("san_max"),
+            "mp": int(character.get("mp") or 0),
+            "mp_max": character.get("mp_max"),
+        }
+        if ctx.get("character_id"):
+            crud.update_character_vitals(
+                db, ctx["character_id"], hp=vitals["hp"], san=vitals["san"], mp=vitals["mp"]
+            )
+
+    combat_event = state.get("combat_event")
+    san_event = state.get("san_event")
+    if combat_event:
+        crud.add_message(db, ctx["sid"], "combat", "", combat_event)
+    if san_event:
+        crud.add_message(db, ctx["sid"], "san", "", san_event)
+
+    return {
+        "combat": combat,
+        "combat_event": combat_event,
+        "san_event": san_event,
+        "vitals": vitals,
+    }
 
 
 def _sse(event: str, data: dict[str, Any]) -> str:
@@ -188,20 +265,14 @@ def _sse(event: str, data: dict[str, Any]) -> str:
 @router.post("/game/turn")
 async def game_turn(req: TurnRequest, db: Session = Depends(get_db)) -> dict:
     """跑一轮（非流式）：玩家行动 → LangGraph → KP 回复，全程落库。"""
-    sid, history, character, scenario_id = _prepare_turn(db, req)
+    ctx = _prepare_turn(db, req)
+    sid = ctx["sid"]
     action = (req.action or "").strip()
     if action:
         crud.add_message(db, sid, "player", action)
 
-    state = await build_game_graph().ainvoke(
-        {
-            "session_id": sid,
-            "history": history,
-            "action": action,
-            "character": character,
-            "scenario_id": scenario_id,
-        }
-    )
+    state = await build_game_graph().ainvoke(_graph_input(ctx, action))
+    updates = _persist_turn(db, ctx, state)
 
     roll = state.get("roll")
     if roll:
@@ -216,6 +287,7 @@ async def game_turn(req: TurnRequest, db: Session = Depends(get_db)) -> dict:
         "kp_reply": kp_reply,
         "needs_roll": state.get("needs_roll", False),
         "roll": roll,
+        **updates,
     }
 
 
@@ -230,7 +302,8 @@ async def game_turn_stream(req: TurnRequest, db: Session = Depends(get_db)):
     - `done`  {session_id, kp_reply}  回合结束（消息已落库）
     - `error` {message}               出错
     """
-    sid, history, character, scenario_id = _prepare_turn(db, req)
+    ctx = _prepare_turn(db, req)
+    sid = ctx["sid"]
     action = (req.action or "").strip()
     if action:
         crud.add_message(db, sid, "player", action)
@@ -240,16 +313,11 @@ async def game_turn_stream(req: TurnRequest, db: Session = Depends(get_db)):
 
         collected: list[str] = []
         roll: dict[str, Any] | None = None
+        snapshot: dict[str, Any] = {}
         try:
             graph = build_game_graph()
             async for mode, data in graph.astream(
-                {
-                    "session_id": sid,
-                    "history": history,
-                    "action": action,
-                    "character": character,
-                    "scenario_id": scenario_id,
-                },
+                _graph_input(ctx, action),
                 stream_mode=["updates", "messages"],
             ):
                 if mode == "messages":
@@ -260,21 +328,33 @@ async def game_turn_stream(req: TurnRequest, db: Session = Depends(get_db)):
                         yield _sse("delta", {"text": text})
                 else:  # updates：节点级状态更新
                     for node, payload in (data or {}).items():
-                        node_roll = (payload or {}).get("roll")
+                        if not isinstance(payload, dict):
+                            continue
+                        snapshot.update(payload)
+                        node_roll = payload.get("roll")
                         if node == "roll" and node_roll:
                             roll = node_roll
                             yield _sse("roll", {"roll": node_roll})
+                        node_combat = payload.get("combat_event")
+                        if node == "combat" and node_combat:
+                            yield _sse("combat", {"combat": node_combat})
         except Exception as exc:  # 流中异常也走标准事件，前端可提示
             yield _sse("error", {"message": f"{type(exc).__name__}: {exc}"})
             return
 
-        reply = "".join(collected).strip()
+        # 流式增量里可能夹带系统标记（[[SAN:..]] 等），入库与下发前统一剥掉
+        reply = parse_markers("".join(collected))[0].strip()
+        updates = _persist_turn(db, ctx, snapshot)
         if roll:
             crud.add_message(db, sid, "roll", "", roll)
         if reply:
             crud.add_message(db, sid, "kp", reply)
         crud.touch_session(db, sid)
 
+        if updates.get("san_event"):
+            yield _sse("san", {"san": updates["san_event"]})
+        if updates.get("vitals"):
+            yield _sse("vitals", {"vitals": updates["vitals"]})
         yield _sse("done", {"session_id": sid, "kp_reply": reply})
 
     return StreamingResponse(

@@ -8,6 +8,12 @@ backend/.env
 chroma_db/
 backend/chroma_db/
 
+# ── 运行时数据（用户上传 / 头像）──
+backend/uploads/
+
+# ── 私有规则资料（正版电子书摘录等，仅本地导库）──
+backend/knowledge/private/
+
 # ── Node ──
 frontend/node_modules/
 frontend/dist/

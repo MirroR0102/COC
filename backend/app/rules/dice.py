@@ -81,3 +81,35 @@ def damage_roll(spec: str) -> RollResult:
     mod = int(m.group(3) or 0)
     rolls = [random.randint(1, sides) for _ in range(n)]
     return {"spec": spec, "rolls": rolls, "total": max(0, sum(rolls) + mod)}
+
+
+# ── 通用骰表达式（供 SAN 损失 / 伤害 / 伤害加值共用）──
+_EXPR = re.compile(r"^\s*(\d*)\s*[dD](\d+)\s*([+-]\s*\d+)?\s*$")
+
+
+def roll_expr(expr: str) -> int:
+    """掷骰表达式：支持 "1D4"、"2D6+1"、"1D10"、以及纯数字（含负数 "−1"/-1）。"""
+    text = str(expr).strip().replace("−", "-")
+    if re.fullmatch(r"[+-]?\d+", text):
+        return int(text)
+    m = _EXPR.match(text)
+    if not m:
+        raise ValueError(f"无法解析的骰表达式: {expr!r}")
+    n = int(m.group(1) or 1)
+    sides = int(m.group(2))
+    mod = int((m.group(3) or "0").replace(" ", ""))
+    return sum(random.randint(1, sides) for _ in range(n)) + mod
+
+
+def max_expr(expr: str) -> int:
+    """骰表达式的最大值（用于大成功/贯通等的"最大伤害"）。"""
+    text = str(expr).strip().replace("−", "-")
+    if re.fullmatch(r"[+-]?\d+", text):
+        return int(text)
+    m = _EXPR.match(text)
+    if not m:
+        raise ValueError(f"无法解析的骰表达式: {expr!r}")
+    n = int(m.group(1) or 1)
+    sides = int(m.group(2))
+    mod = int((m.group(3) or "0").replace(" ", ""))
+    return n * sides + mod

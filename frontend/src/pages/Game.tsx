@@ -1,16 +1,30 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { Link, useParams } from 'react-router-dom'
-import { gameTurnStream, getSession, type CharacterData, type RollResult } from '../api/client'
+import {
+  gameTurnStream,
+  getSession,
+  type CharacterData,
+  type CombatEvent,
+  type RollResult,
+  type SanEvent,
+  type Vitals,
+} from '../api/client'
 import Dice from '../components/Dice'
 import StatBar from '../components/StatBar'
 import { DEFAULT_CHARACTER, WELCOME_TEXT } from '../data/defaults'
 
-interface Message {
-  id: number
-  role: 'kp' | 'player' | 'roll'
-  content: string
-  roll?: RollResult
-}
+type Message =
+  | { id: number; role: 'kp'; content: string }
+  | { id: number; role: 'player'; content: string }
+  | { id: number; role: 'roll'; roll: RollResult }
+  | { id: number; role: 'san'; san: SanEvent }
+  | { id: number; role: 'combat'; combat: CombatEvent }
+
+/** 拗掉 KP 回复里的系统标记（[[SAN:..]] / [[MOB:..]] / [[COMBAT:END]]），流式时也拗掉残缺尾巴。 */
+const stripMarkers = (text: string) =>
+  text.replace(/\[\[[^\]]*\]\]\s*/g, '').replace(/\[\[[^\]]*$/, '')
+
+const PLAYER_STATUS: Record<string, string> = { dead: '已倒下', dying: '濒死', unconscious: '昏迷' }
 
 /** COC7 八项属性的固定展示顺序（MySQL 的 JSON 列不保证键顺序）。 */
 const ATTR_ORDER = ['力量', '体质', '体型', '敏捷', '外貌', '智力', '意志', '教育']
@@ -59,6 +73,84 @@ function CharacterCard({ character }: { character: CharacterData }) {
   )
 }
 
+/** 理智事件卡：检定、损失、SAN 变化与疯狂判定。 */
+function SanCard({ event }: { event: SanEvent }) {
+  const extra = event.logs?.slice(1) ?? []
+  return (
+    <div className="msg msg-san rise">
+      <div className="san-card">
+        <div className="san-head">
+          <span className="san-title">理智检定 · {event.spec}</span>
+          <span className={`san-loss${event.loss > 0 ? ' bad' : ''}`}>-{event.loss} SAN</span>
+          {event.bout?.success && (
+            <span className="san-tag">临时疯狂 {event.bout.rounds} 轮</span>
+          )}
+          {event.daily?.indefinite && <span className="san-tag">不定性疯狂</span>}
+        </div>
+        <div className="san-nums">
+          出目 <b>{event.roll}</b> / {event.target} · {event.degree} ／ SAN{' '}
+          <b>{event.san_before}</b> → <b>{event.san_after}</b>
+        </div>
+        {extra.length > 0 && (
+          <ul className="san-log">
+            {extra.map((line, i) => (
+              <li key={i}>{line}</li>
+            ))}
+          </ul>
+        )}
+      </div>
+    </div>
+  )
+}
+
+/** 战斗轮结算卡：敌人血条 + 本回合日志。 */
+function CombatCard({ event }: { event: CombatEvent }) {
+  return (
+    <div className="msg msg-combat rise">
+      <div className="combat-card">
+        <div className="combat-head">
+          <span className="combat-title">战斗 · 第 {event.round} 轮</span>
+          {event.player.status !== 'ok' && (
+            <span className="combat-tag">{PLAYER_STATUS[event.player.status] ?? event.player.status}</span>
+          )}
+          <span className="combat-hp">
+            你 <b>{event.player.hp}</b>/{event.player.hp_max}
+          </span>
+        </div>
+        {event.enemies.length > 0 && (
+          <div className="combat-enemies">
+            {event.enemies.map((e) => {
+              const pct =
+                e.hp != null && e.hp_max
+                  ? Math.max(0, Math.round((Math.max(0, e.hp) / e.hp_max) * 100))
+                  : 0
+              return (
+                <div className="enemy-row" key={e.name}>
+                  <span className="enemy-name">{e.name}</span>
+                  <span className="enemy-bar">
+                    <i
+                      className={e.status === 'alive' ? '' : 'down'}
+                      style={{ width: `${e.status === 'alive' ? pct : 0}%` }}
+                    />
+                  </span>
+                  <span className="enemy-hp">
+                    {Math.max(0, e.hp ?? 0)}/{e.hp_max ?? '?'}
+                  </span>
+                </div>
+              )
+            })}
+          </div>
+        )}
+        <ul className="combat-log">
+          {event.log.map((line, i) => (
+            <li key={i}>{line}</li>
+          ))}
+        </ul>
+      </div>
+    </div>
+  )
+}
+
 export default function Game() {
   const { sessionId } = useParams()
   const [messages, setMessages] = useState<Message[]>([])
@@ -81,12 +173,14 @@ export default function Game() {
       .then((detail) => {
         if (!alive) return
         setMessages(
-          detail.messages.map((m) => ({
-            id: m.id,
-            role: m.role,
-            content: m.content,
-            roll: m.roll ?? undefined,
-          })),
+          detail.messages.map((m): Message => {
+            if (m.role === 'roll' && m.roll) return { id: m.id, role: 'roll', roll: m.roll as RollResult }
+            if (m.role === 'san' && m.roll) return { id: m.id, role: 'san', san: m.roll as SanEvent }
+            if (m.role === 'combat' && m.roll)
+              return { id: m.id, role: 'combat', combat: m.roll as CombatEvent }
+            if (m.role === 'player') return { id: m.id, role: 'player', content: m.content }
+            return { id: m.id, role: 'kp', content: m.content }
+          }),
         )
         if (detail.character) setCharacter(detail.character)
         setMeta({ title: detail.title, chapter: detail.chapter })
@@ -120,28 +214,45 @@ export default function Game() {
       { id: kpId, role: 'kp', content: '' },
     ])
 
+    // 检定/战斗/理智卡片都要插在 KP 气泡之前
+    const insertBeforeKp = (list: Message[], card: Message): Message[] => {
+      const idx = list.findIndex((x) => x.id === kpId)
+      return idx < 0 ? [...list, card] : [...list.slice(0, idx), card, ...list.slice(idx)]
+    }
+
     try {
       await gameTurnStream(text, sessionId, {
         onRoll: (roll) =>
-          setMessages((m) => {
-            const rollMsg: Message = { id: nextId.current++, role: 'roll', content: '', roll }
-            const idx = m.findIndex((x) => x.id === kpId)
-            // 检定卡要插在 KP 气泡之前
-            return idx < 0
-              ? [...m, rollMsg]
-              : [...m.slice(0, idx), rollMsg, ...m.slice(idx)]
-          }),
+          setMessages((m) => insertBeforeKp(m, { id: nextId.current++, role: 'roll', roll })),
+        onCombat: (combat) =>
+          setMessages((m) => insertBeforeKp(m, { id: nextId.current++, role: 'combat', combat })),
+        onSan: (san) =>
+          setMessages((m) => insertBeforeKp(m, { id: nextId.current++, role: 'san', san })),
+        onVitals: (v: Vitals) =>
+          setCharacter((c) => ({ ...c, hp: v.hp, san: v.san, mp: v.mp })),
+        onDone: (payload) =>
+          setMessages((m) =>
+            m.map((x) =>
+              x.id === kpId && x.role === 'kp' && payload.kp_reply
+                ? { ...x, content: payload.kp_reply }
+                : x,
+            ),
+          ),
         onDelta: (piece) =>
           setMessages((m) =>
-            m.map((x) => (x.id === kpId ? { ...x, content: x.content + piece } : x)),
+            m.map((x) =>
+              x.id === kpId && x.role === 'kp' ? { ...x, content: x.content + piece } : x,
+            ),
           ),
         onError: (msg) =>
-          setMessages((m) => m.map((x) => (x.id === kpId ? { ...x, content: `（${msg}）` } : x))),
+          setMessages((m) =>
+            m.map((x) => (x.id === kpId && x.role === 'kp' ? { ...x, content: `（${msg}）` } : x)),
+          ),
       })
     } catch (e) {
       setMessages((m) =>
         m.map((x) =>
-          x.id === kpId
+          x.id === kpId && x.role === 'kp'
             ? { ...x, content: `（与守秘人的联系中断了：${(e as Error).message}）` }
             : x,
         ),
@@ -185,7 +296,7 @@ export default function Game() {
               </div>
             )}
             {messages.map((m) => {
-              if (m.role === 'roll' && m.roll) {
+              if (m.role === 'roll') {
                 return (
                   <div key={m.id} className="msg msg-roll rise">
                     <div className="roll-card">
@@ -205,6 +316,8 @@ export default function Game() {
                   </div>
                 )
               }
+              if (m.role === 'san') return <SanCard key={m.id} event={m.san} />
+              if (m.role === 'combat') return <CombatCard key={m.id} event={m.combat} />
               if (m.role === 'player') {
                 return (
                   <div key={m.id} className="msg msg-player rise">
@@ -212,11 +325,12 @@ export default function Game() {
                   </div>
                 )
               }
+              const text = stripMarkers(m.content)
               return (
                 <div key={m.id} className="msg msg-kp rise">
                   <div className="kp-tag">KP</div>
                   <div className="bubble">
-                    {m.content || <span className="dots">KP 正在落笔…</span>}
+                    {text || (busy ? <span className="dots">KP 正在落笔…</span> : '')}
                   </div>
                 </div>
               )

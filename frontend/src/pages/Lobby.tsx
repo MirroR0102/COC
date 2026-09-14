@@ -4,8 +4,10 @@ import {
   createSession,
   getScenario,
   health,
+  listCharacters,
   listScenarios,
   listSessions,
+  type CharacterData,
   type HealthInfo,
   type Scenario,
   type ScenarioBrief,
@@ -46,6 +48,8 @@ export default function Lobby() {
   const [openId, setOpenId] = useState<string | null>(null)
   const [detail, setDetail] = useState<Scenario | null>(null)
   const [starting, setStarting] = useState(false)
+  const [characters, setCharacters] = useState<CharacterData[]>([])
+  const [charId, setCharId] = useState<string>('')
 
   useEffect(() => {
     health()
@@ -58,6 +62,9 @@ export default function Lobby() {
     listSessions()
       .then((r) => setSessions(r.items))
       .catch(() => setSessions([]))
+    listCharacters()
+      .then((r) => setCharacters(r.items))
+      .catch(() => setCharacters([]))
   }, [])
 
   // 打开详情弹窗时按需拉取完整内容
@@ -82,16 +89,19 @@ export default function Lobby() {
     }
   }
 
+  const selectedCharacter = characters.find((c) => String(c.id) === charId) ?? null
+
   const startWithScenario = (sc: Scenario) =>
     void create({
       title: sc.title,
       scenario: sc.title,
       chapter: sc.era,
       scenario_id: sc.id,
-      character: DEFAULT_CHARACTER,
+      character: selectedCharacter ?? DEFAULT_CHARACTER,
     })
 
-  const startFree = () => void create({ ...DEFAULT_CAMPAIGN, character: DEFAULT_CHARACTER })
+  const startFree = () =>
+    void create({ ...DEFAULT_CAMPAIGN, character: selectedCharacter ?? DEFAULT_CHARACTER })
 
   return (
     <div className="lobby">
@@ -109,6 +119,34 @@ export default function Lobby() {
         {error && <p className="lobby-error">{error}</p>}
 
         <div className="ornament">◆</div>
+
+        <div className="lobby-char">
+          <span className="section-title">调查员</span>
+          <select
+            className="input"
+            style={{ width: 240, padding: '8px 10px' }}
+            value={charId}
+            onChange={(e) => setCharId(e.target.value)}
+          >
+            <option value="">默认 · 爱德华·卡特</option>
+            {characters.map((c) => (
+              <option key={c.id} value={String(c.id)}>
+                {c.name} · {c.occupation || '调查员'}
+              </option>
+            ))}
+          </select>
+          <button className="chip-btn" onClick={() => navigate('/create')}>
+            ＋ 创建调查员
+          </button>
+          {selectedCharacter?.id && (
+            <button
+              className="chip-btn"
+              onClick={() => navigate(`/create/${selectedCharacter.id}`)}
+            >
+              编辑
+            </button>
+          )}
+        </div>
 
         <h2 className="section-title">剧本库</h2>
         <div className="scenario-list">

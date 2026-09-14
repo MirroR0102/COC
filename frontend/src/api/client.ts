@@ -7,11 +7,51 @@ export interface RollResult {
   skill_name: string
 }
 
+/** 理智事件（SAN 检定 + 疯狂判定），对应后端 sanity.evaluate_sanity_event 的结果。 */
+export interface SanEvent {
+  roll: number
+  target: number
+  success: boolean
+  degree: string
+  spec: string
+  loss_expr: string
+  loss: number
+  san_before: number
+  san_after: number
+  bout_trigger: boolean
+  bout?: { roll: number; target: number; success: boolean; rounds: number }
+  daily?: { limit: number; before: number; after: number; indefinite: boolean }
+  logs: string[]
+}
+
+/** 战斗事件（一个战斗轮结算），对应后端 combat 节点的 combat_event。 */
+export interface CombatEvent {
+  round: number
+  player_attack: Record<string, unknown> | null
+  enemy_attacks: Record<string, unknown>[]
+  enemies: { name: string; hp: number | null; hp_max: number | null; status: string }[]
+  player: { hp: number | null; hp_max: number | null; status: string }
+  log: string[]
+}
+
+/** 回合更新后的数值快照（用于右侧角色卡即时刷新）。 */
+export interface Vitals {
+  hp: number
+  hp_max: number | null
+  san: number
+  san_max: number | null
+  mp: number
+  mp_max: number | null
+}
+
 export interface TurnResult {
   session_id: string
   kp_reply: string
   needs_roll: boolean
   roll: RollResult | null
+  combat_event?: CombatEvent | null
+  san_event?: SanEvent | null
+  vitals?: Vitals | null
 }
 
 export interface HealthInfo {
@@ -28,21 +68,39 @@ export interface CharacterData {
   name: string
   occupation: string
   age?: number
+  player?: string
+  gender?: string
+  residence?: string
+  birthplace?: string
+  era?: string
+  education_org?: string
+  notes?: string
   attrs: Record<string, number>
   skills: Record<string, number>
+  skill_alloc?: Record<string, Record<string, number>>
   hp: number
   hp_max: number
   san: number
   san_max: number
   mp: number
   mp_max: number
+  background?: Record<string, string>
+  weapons?: unknown[]
+  equipment?: string
+  assets?: string
+  growth?: string
+  companions?: string
+  avatar?: string
+  origin?: string
+  warnings?: string[]
 }
 
 export interface ChatMessage {
   id: number
-  role: 'kp' | 'player' | 'roll'
+  role: 'kp' | 'player' | 'roll' | 'san' | 'combat'
   content: string
-  roll: RollResult | null
+  /** roll 角色下是检定结果；san / combat 角色下是对应事件包。 */
+  roll: RollResult | SanEvent | CombatEvent | null
   created_at?: string | null
 }
 
@@ -142,6 +200,9 @@ export function gameTurn(action: string, sessionId?: string): Promise<TurnResult
 export interface TurnStreamHandlers {
   onStart?: (sessionId: string) => void
   onRoll?: (roll: RollResult) => void
+  onCombat?: (event: CombatEvent) => void
+  onSan?: (event: SanEvent) => void
+  onVitals?: (vitals: Vitals) => void
   onDelta?: (text: string) => void
   onDone?: (payload: { session_id: string; kp_reply: string }) => void
   onError?: (message: string) => void
@@ -152,6 +213,9 @@ interface StreamPayload {
   kp_reply?: string
   text?: string
   roll?: RollResult
+  combat?: CombatEvent
+  san?: SanEvent
+  vitals?: Vitals
   message?: string
 }
 
@@ -184,6 +248,15 @@ export async function gameTurnStream(
         break
       case 'roll':
         if (payload.roll) handlers.onRoll?.(payload.roll)
+        break
+      case 'combat':
+        if (payload.combat) handlers.onCombat?.(payload.combat)
+        break
+      case 'san':
+        if (payload.san) handlers.onSan?.(payload.san)
+        break
+      case 'vitals':
+        if (payload.vitals) handlers.onVitals?.(payload.vitals)
         break
       case 'delta':
         if (payload.text) handlers.onDelta?.(payload.text)
@@ -223,3 +296,224 @@ export async function gameTurnStream(
     }
   }
 }
+
+// ═══════════ 角色创建 ═══════════
+
+export interface Occupation {
+  id: string
+  name: string
+  points: { fixed: [string, number][]; choice: (string | number)[][] }
+  credit: [number, number]
+  skills: string[]
+}
+
+export interface AgeSpec {
+  deduct?: { total: number; from: string[] }
+  reduce?: { total: number; from: string }
+  edu_checks?: number
+  luck_reroll?: boolean
+  error?: string
+}
+
+export interface DerivedValues {
+  hp: number
+  hp_max: number
+  hp_major: number
+  mp: number
+  mp_max: number
+  san: number
+  san_max: number
+  mov: number
+  db: string
+  build: number
+  halves: Record<string, { half: number; fifth: number }>
+}
+
+export interface CreationMeta {
+  attr_order: string[]
+  luck_key: string
+  attr_formula: Record<string, string>
+  point_total: number
+  point_min: number
+  point_max: number
+  quick_values: number[]
+  skill_keys: string[]
+  skill_bases: Record<
+    string,
+    { kind: 'fixed'; value: number } | { kind: 'attr'; attr: string; div: number }
+  >
+  background_fields: string[]
+  info_fields: string[]
+  occupations: Occupation[]
+  skill_max: number
+  credit_skill: string
+  mythos_skill: string
+  age_table_note: string
+  services: {
+    vision_ready: boolean
+    vision_provider: string
+    imagegen: { available: boolean; provider: string; model: string }
+    avatar_max_mb: number
+  }
+}
+
+export interface GenerationResult {
+  attrs: Record<string, number>
+  logs: string[]
+  method: string
+  spec: AgeSpec
+}
+
+export interface AgeAdjustResult {
+  attrs: Record<string, number>
+  logs: string[]
+  spec: AgeSpec
+  derived: DerivedValues
+}
+
+export interface AgentReply {
+  reply: string
+  draft?: CharacterData | null
+  logs?: string[]
+  tool?: string
+}
+
+export interface SkillAllocation {
+  skills: Record<string, number>
+  alloc: Record<string, Record<string, number>>
+  logs: string[]
+}
+
+export interface RuleHit {
+  source: string
+  section: string
+  text: string
+  score: number
+}
+
+/** 建卡页静态元数据（技能表 / 职业模板 / 服务可用性）。 */
+export const getCreationMeta = () => request<CreationMeta>('/creation/meta')
+
+/** 生成属性（roll / points / quick / random）。 */
+export const generateAttributes = (method: string, age: number) =>
+  request<GenerationResult>('/creation/generate', {
+    method: 'POST',
+    body: JSON.stringify({ method, age }),
+  })
+
+/** 应用年龄调整（减值 + 教育成长检定 + 幸运重掷）。 */
+export const ageAdjust = (attrs: Record<string, number>, age: number) =>
+  request<AgeAdjustResult>('/creation/age-adjust', {
+    method: 'POST',
+    body: JSON.stringify({ attrs, age }),
+  })
+
+/** 单属性重掷。 */
+export const rollOneAttr = (attr: string) =>
+  request<{ attr: string; value: number; log: string }>('/creation/roll-one', {
+    method: 'POST',
+    body: JSON.stringify({ attr }),
+  })
+
+/** 推导派生值（HP/MP/SAN/MOV/DB/Build）。 */
+export const deriveValues = (attrs: Record<string, number>, age: number) =>
+  request<{ derived: DerivedValues }>('/creation/derive', {
+    method: 'POST',
+    body: JSON.stringify({ attrs, age }),
+  })
+
+/** 按职业公式自动分配技能点。 */
+export const allocateSkills = (payload: {
+  attrs: Record<string, number>
+  occupation?: string | Occupation | null
+  priorities?: string[]
+  cap?: number
+}) =>
+  request<SkillAllocation>('/creation/allocate-skills', {
+    method: 'POST',
+    body: JSON.stringify(payload),
+  })
+
+/** 创建智能体对话（问答 / 随机 / 按描述生成）。 */
+export const creationAgent = (
+  messages: { role: string; content: string }[],
+  draft?: CharacterData | null,
+) =>
+  request<AgentReply>('/creation/agent', {
+    method: 'POST',
+    body: JSON.stringify({ messages, draft: draft ?? null }),
+  })
+
+/** 规则速查（自写规则摘要的检索接口）。 */
+export const searchRules = (q: string, topK = 4) =>
+  request<{ items: RuleHit[] }>(`/creation/rules/search?q=${encodeURIComponent(q)}&top_k=${topK}`)
+
+/** 通用表单上传（头像 / 照片）。 */
+async function uploadForm<T>(path: string, file: File): Promise<T> {
+  const form = new FormData()
+  form.append('file', file)
+  const res = await fetch(`${BASE}${path}`, { method: 'POST', body: form })
+  if (!res.ok) {
+    let detail = `HTTP ${res.status}`
+    try {
+      const body = (await res.json()) as { detail?: string }
+      if (body?.detail) detail = body.detail
+    } catch {
+      /* 非 JSON 响应 */
+    }
+    throw new Error(detail)
+  }
+  return res.json() as Promise<T>
+}
+
+/** 上传头像（服务端格式校验 + 视觉模型内容审核）。 */
+export const uploadAvatar = (file: File) =>
+  uploadForm<{ avatar: string; url: string; moderation: { status: string; reason: string } }>(
+    '/creation/avatar',
+    file,
+  )
+
+/** AI 生成头像（未配置 Key 时返回 status=not_configured）。 */
+export const generateAvatar = (prompt: string) =>
+  request<{
+    status: string
+    avatar?: string
+    url?: string
+    provider?: string
+    message?: string
+    moderation?: { status: string; reason: string }
+  }>('/creation/avatar/generate', {
+    method: 'POST',
+    body: JSON.stringify({ prompt }),
+  })
+
+/** 角色卡照片识别（未配置视觉模型时返回 status=not_configured）。 */
+export const parseCharacterPhoto = (file: File) =>
+  uploadForm<{
+    status: string
+    draft?: CharacterData
+    warnings?: string[]
+    message?: string
+    raw_text?: string
+  }>('/creation/parse-photo', file)
+
+// ── 角色卡 CRUD ──
+export const listCharacters = () => request<{ items: CharacterData[] }>('/characters')
+
+export const createCharacter = (payload: Record<string, unknown>) =>
+  request<{ character: CharacterData }>('/characters', {
+    method: 'POST',
+    body: JSON.stringify(payload),
+  })
+
+export const updateCharacter = (id: number, payload: Record<string, unknown>) =>
+  request<{ character: CharacterData }>(`/characters/${id}`, {
+    method: 'PUT',
+    body: JSON.stringify(payload),
+  })
+
+export const getCharacter = (id: number) =>
+  request<{ character: CharacterData }>(`/characters/${id}`)
+
+export const deleteCharacter = (id: number) =>
+  request<{ ok: boolean }>(`/characters/${id}`, { method: 'DELETE' })

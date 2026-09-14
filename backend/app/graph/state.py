@@ -13,3 +13,13 @@ class GameState(TypedDict, total=False):
     roll: dict[str, Any] | None               # 规则引擎产出的检定结果
     kp_reply: str                             # KP 本轮旁白
     phase: str                                # narrate | roll | combat | end
+    # ── 战斗 / 理智 / 状态（v0.3 新增）──
+    route: str                                # combat | roll | narrate
+    combat: dict[str, Any] | None             # 战斗状态 {active, round, enemies[], status}
+    combat_event: dict[str, Any] | None       # 本轮战斗结算结果（前端战斗卡）
+    combat_brief: str                         # 给 KP 的战斗简报（敌我状态）
+    status: dict[str, Any] | None             # {dying, unconscious, dead, escaped}
+    daily_san_loss: int                       # 本日累计 SAN 损失（不定性疯狂阈值用）
+    san_event: dict[str, Any] | None          # 本轮理智事件结果
+    markers: list[dict[str, Any]]             # KP 输出里的系统标记（[[SAN:..]] 等）
+    sys_notes: list[str]                      # 历史系统结算注记（检定/战斗/理智，供 KP 参考）

@@ -1,0 +1,184 @@
+"""图节点级测试：路由 / 战斗轮 / 标记结算 / 濒死维持（不依赖 LLM 与数据库）。"""
+from __future__ import annotations
+
+import copy
+import random
+import sys
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+
+try:
+    sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+    sys.stderr.reconfigure(encoding="utf-8", errors="replace")
+except Exception:
+    pass
+
+from app.graph.game import _combat_turn, _parse_mob, _resolve, _router, parse_markers  # noqa: E402
+
+FAILED: list[str] = []
+
+
+def check(name: str, cond: bool, detail: str = "") -> None:
+    print(f"{'PASS' if cond else 'FAIL'} - {name}{(' | ' + detail) if detail and not cond else ''}")
+    if not cond:
+        FAILED.append(name)
+
+
+CHARACTER = {
+    "name": "测试员",
+    "age": 30,
+    "attrs": {"力量": 60, "体质": 60, "体型": 60, "敏捷": 65, "外貌": 50, "智力": 70, "意志": 60, "教育": 65},
+    "skills": {"闪避": 40, "格斗(斗殴)": 50, "射击(手枪)": 60},
+    "hp": 12, "hp_max": 12,
+    "san": 55, "san_max": 99,
+    "mp": 12, "mp_max": 12,
+}
+
+MOB_LINE = "[[MOB:邪教徒|hp=11|dodge=30|fight=45|dmg=1D4|db=-1|armor=1|dex=45]]"
+
+# ── 标记解析 ──
+clean, markers = parse_markers(f"你看到了它。\n[[SAN:1/1D4]]\n{MOB_LINE}\n[[COMBAT:END]]")
+check("标记剥离后文本干净", clean == "你看到了它。", repr(clean))
+clean2, _ = parse_markers("你看到了它。\n系统指令：\n[[SAN:1/1D4]]")
+check("「系统指令：」残留行被清理", clean2 == "你看到了它。", repr(clean2))
+check("解析出 3 个标记", len(markers) == 3, str(markers))
+check("标记种类顺序", [m["kind"] for m in markers] == ["SAN", "MOB", "COMBAT"])
+
+mob = _parse_mob("邪教徒|hp=11|dodge=30|fight=45|dmg=1D4|db=-1|armor=1|dex=45")
+check("MOB 解析 hp=11", mob["hp"] == 11 and mob["hp_max"] == 11)
+check("MOB 解析 db/dmg", mob["db"] == "-1" and mob["dmg"] == "1D4")
+check("MOB 缺省值", _parse_mob("深潜者|hp=13")["dodge"] == 25)
+
+# ── 路由 ──
+r1 = _router({"action": "我开枪射击", "combat": {"active": True, "enemies": [mob]}, "status": {}})
+check("战斗中攻击 → combat 路由", r1["route"] == "combat")
+r2 = _router({"action": "我搜索房间", "combat": {}, "status": {}})
+check("普通技能 → roll 路由", r2["route"] == "roll")
+r3 = _router({"action": "我凝视那团黑暗", "combat": {}, "status": {}})
+check("无技能行动 → narrate 路由", r3["route"] == "narrate")
+r4 = _router({"action": "我包扎伤口", "combat": {}, "status": {"dying": True}})
+check("濒死 → combat 路由（维持检定）", r4["route"] == "combat")
+
+# ── 战斗轮：攻击 + 敌人反击（不变量 ×200）──
+random.seed(5)
+combat_ok = True
+first_sample = None
+for i in range(200):
+    state = {
+        "action": "我开枪射击那个邪教徒",
+        "character": copy.deepcopy(CHARACTER),
+        "combat": {"active": True, "round": 1, "enemies": [copy.deepcopy(mob)]},
+        "status": {},
+    }
+    out = _combat_turn(state)
+    ev = out["combat_event"]
+    ok = (
+        ev["player_attack"] is not None
+        and ev["enemies"][0]["hp"] <= 11
+        and ev["player"]["hp"] <= 12
+        and len(ev["log"]) >= 1
+    )
+    pa = ev["player_attack"]
+    if pa.get("hit"):
+        ok = ok and pa["damage"] > 0 and pa["target"] == "邪教徒"
+    combat_ok = combat_ok and ok
+    if first_sample is None:
+        first_sample = ev
+check("战斗结算不变量 ×200", combat_ok)
+print("  样例日志：", "；".join((first_sample or {}).get("log", [])[:4]))
+
+# 敌人全灭 → 自动清场
+enemy_dead = copy.deepcopy(mob)
+enemy_dead["hp"] = 1
+random.seed(1)
+sweep_ok = False
+for _ in range(60):
+    state = {
+        "action": "我开枪射击那个邪教徒",
+        "character": copy.deepcopy(CHARACTER),
+        "combat": {"active": True, "round": 3, "enemies": [copy.deepcopy(enemy_dead)]},
+        "status": {},
+    }
+    out = _combat_turn(state)
+    ev = out["combat_event"]
+    if all(e["status"] != "alive" for e in ev["enemies"]):
+        sweep_ok = out["combat"]["active"] is False and out["combat"]["status"] == "cleared"
+        if sweep_ok:
+            break
+check("敌人全灭 → 自动清场", sweep_ok)
+
+# ── 撤离 ──
+random.seed(42)
+flee_ran = False
+for _ in range(60):
+    state = {
+        "action": "我拔腿就跑",
+        "character": copy.deepcopy(CHARACTER),
+        "combat": {"active": True, "round": 1, "enemies": [copy.deepcopy(mob)]},
+        "status": {},
+    }
+    out = _combat_turn(state)
+    if out["combat"].get("status") == "escaped":
+        flee_ran = out["combat"]["active"] is False
+        break
+check("撤离成功会结束战斗", flee_ran)
+
+# ── 濒死维持 ──
+random.seed(9)
+dying_ok = True
+died_seen = False
+survived_seen = False
+for _ in range(80):
+    state = {
+        "action": "我试图按住伤口",
+        "character": {**copy.deepcopy(CHARACTER), "hp": 0},
+        "combat": {},
+        "status": {"dying": True},
+    }
+    out = _combat_turn(state)
+    log_text = "；".join(out["combat_event"]["log"])
+    dying_ok = dying_ok and "濒死维持" in log_text
+    if out["status"].get("dead"):
+        died_seen = True
+    else:
+        survived_seen = True
+check("濒死维持检定必执行", dying_ok)
+check("濒死结果有生有死（概率分支正常）", died_seen and survived_seen)
+
+# ── 标记结算：SAN ──
+random.seed(21)
+state = {
+    "character": copy.deepcopy(CHARACTER),
+    "combat": {},
+    "status": {},
+    "daily_san_loss": 0,
+    "markers": [{"kind": "SAN", "args": "1/1D4"}],
+}
+out = _resolve(state)
+san_ev = out.get("san_event")
+check("SAN 事件生成", isinstance(san_ev, dict) and san_ev.get("san_after", 99) <= 55)
+check("SAN 数值回写", out["character"]["san"] == san_ev["san_after"])
+check("日损失累计更新", out["daily_san_loss"] == san_ev["daily"]["after"])
+
+# ── 标记结算：MOB / COMBAT:END ──
+out2 = _resolve({
+    "character": copy.deepcopy(CHARACTER),
+    "combat": {},
+    "status": {},
+    "daily_san_loss": 0,
+    "markers": [{"kind": "MOB", "args": "深潜者|hp=13"}],
+})
+check("MOB 标记开战", out2["combat"]["active"] and len(out2["combat"]["enemies"]) == 1)
+out3 = _resolve({
+    "character": copy.deepcopy(CHARACTER),
+    "combat": out2["combat"],
+    "status": {},
+    "daily_san_loss": 0,
+    "markers": [{"kind": "COMBAT", "args": "END"}],
+})
+check("COMBAT:END 结束战斗", out3["combat"]["active"] is False)
+
+print()
+print(f"共 {len(FAILED)} 项失败" if FAILED else "全部通过 ✔")
+sys.exit(1 if FAILED else 0)

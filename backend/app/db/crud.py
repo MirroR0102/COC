@@ -28,25 +28,75 @@ def ensure_demo_user(db: Session) -> User:
 
 
 # ── 角色卡 ──
+_CHARACTER_COPY_KEYS = (
+    "name", "occupation", "age", "gender", "residence", "birthplace", "era",
+    "education_org", "notes", "attrs", "skills", "skill_alloc",
+    "hp", "hp_max", "san", "san_max", "mp", "mp_max",
+    "background", "weapons", "equipment", "assets", "growth", "companions",
+    "avatar", "origin",
+)
+
+
+def _character_payload(data: dict[str, Any], skip_none: bool = True) -> dict[str, Any]:
+    """把 API 层 payload 映射为 Character 字段（player → player_name）。"""
+    payload: dict[str, Any] = {}
+    for key in _CHARACTER_COPY_KEYS:
+        if key in data and (not skip_none or data[key] is not None):
+            payload[key] = data[key]
+    if "player" in data and (not skip_none or data["player"] is not None):
+        payload["player_name"] = data["player"] or ""
+    for key in ("age", "hp", "hp_max", "san", "san_max", "mp", "mp_max"):
+        if key in payload:
+            payload[key] = int(payload[key] or 0)
+    return payload
+
+
 def create_character(db: Session, user_id: int, data: dict[str, Any]) -> Character:
-    char = Character(
-        user_id=user_id,
-        name=data.get("name") or "无名调查员",
-        occupation=data.get("occupation") or "",
-        age=int(data.get("age") or 0),
-        attrs=data.get("attrs") or {},
-        skills=data.get("skills") or {},
-        hp=int(data.get("hp") or 10),
-        hp_max=int(data.get("hp_max") or data.get("hp") or 10),
-        san=int(data.get("san") or 50),
-        san_max=int(data.get("san_max") or data.get("san") or 50),
-        mp=int(data.get("mp") or 10),
-        mp_max=int(data.get("mp_max") or data.get("mp") or 10),
-    )
+    payload = _character_payload(data)
+    payload.setdefault("name", "无名调查员")
+    payload.setdefault("avatar", "")
+    payload.setdefault("origin", "manual")
+    char = Character(user_id=user_id, **payload)
+    if not char.name:
+        char.name = "无名调查员"
     db.add(char)
     db.commit()
     db.refresh(char)
     return char
+
+
+def list_characters(db: Session, user_id: int, limit: int = 100) -> list[Character]:
+    stmt = (
+        select(Character)
+        .where(Character.user_id == user_id)
+        .order_by(Character.updated_at.desc(), Character.id.desc())
+        .limit(limit)
+    )
+    return list(db.scalars(stmt))
+
+
+def get_character(db: Session, character_id: int) -> Character | None:
+    return db.get(Character, character_id)
+
+
+def update_character(db: Session, character_id: int, data: dict[str, Any]) -> Character | None:
+    char = db.get(Character, character_id)
+    if char is None:
+        return None
+    for key, value in _character_payload(data, skip_none=False).items():
+        setattr(char, key, value)
+    db.commit()
+    db.refresh(char)
+    return char
+
+
+def delete_character(db: Session, character_id: int) -> bool:
+    char = db.get(Character, character_id)
+    if char is None:
+        return False
+    db.delete(char)
+    db.commit()
+    return True
 
 
 # ── 会话 ──
@@ -150,12 +200,37 @@ def count_messages(db: Session, session_id: str) -> int:
 
 
 # ── 游戏状态快照 ──
+def get_state(db: Session, session_id: str) -> dict[str, Any]:
+    gs = db.get(GameState, session_id)
+    return dict(gs.state or {}) if gs else {}
+
+
 def update_state(db: Session, session_id: str, patch: dict[str, Any]) -> None:
     gs = db.get(GameState, session_id)
     if gs is None:
         gs = GameState(session_id=session_id, state={})
         db.add(gs)
     gs.state = {**(gs.state or {}), **patch}
+    db.commit()
+
+
+def update_character_vitals(
+    db: Session,
+    character_id: int,
+    hp: int | None = None,
+    san: int | None = None,
+    mp: int | None = None,
+) -> None:
+    """战斗/SAN 事件后回写角色卡的当前值（上限保护）。"""
+    char = db.get(Character, character_id)
+    if char is None:
+        return
+    if hp is not None:
+        char.hp = max(0, int(hp))
+    if san is not None:
+        char.san = max(0, min(int(san), char.san_max or 99))
+    if mp is not None:
+        char.mp = max(0, int(mp))
     db.commit()
 
 
