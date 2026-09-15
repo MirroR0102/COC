@@ -76,6 +76,8 @@
 
 Windows / PowerShell：用 `backend\.venv\Scripts\python.exe`，不要用系统 `python`（会缺 langgraph 等）。前端必须用 `npm.cmd`，不要用 `npm`（ExecutionPolicy Restricted）。
 
+**8000 只能有一份后端。** `run.py` 的 reload 有时不会杀掉更早启动的 uvicorn / multiprocessing 子进程，新旧图会同时 `LISTEN` 在 `127.0.0.1:8000`，浏览器打到旧进程时检定会**直接出目、没有掷骰按钮**。排查：`netstat -ano | findstr :8000`，只留当前这次 `run.py`。改 `game.py` 后若现象仍在，先确认端口占用再谈代码。
+
 ---
 
 ## 当前待办（可接着做）
@@ -90,6 +92,7 @@ Windows / PowerShell：用 `backend\.venv\Scripts\python.exe`，不要用系统 
 
 - LangGraph KP + 检定/建卡/战斗/理智引擎 + 规则书接入层
 - 玩家点击掷骰：调查技能、战斗攻击/闪避/逃离/急救、SAN 检定（无掷骰动画）
+- 局内检定「直接出目」：曾因 8000 被旧 uvicorn 占用（不是图改回自动掷骰）；代码路径仍是 `await_roll` → 点击 → `/game/roll`
 - 敌人骰 / 伤害骰 / 濒死体质维持仍由引擎自动
 - MySQL 持久化；SSE（`pending_roll` / `roll` / `combat` / `san` / `vitals` / `status` / `delta` / `done`）
 - 剧本分层；建卡流程；开局克隆与去重；大厅删档

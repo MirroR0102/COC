@@ -75,6 +75,8 @@ cd backend
 .venv\Scripts\python.exe run.py                # http://127.0.0.1:8000
 ```
 
+> 8000 端口只能跑一份后端。若游戏里技能检定直接出目、没有「掷骰」按钮，多半是旧进程仍占着端口：`netstat -ano | findstr :8000`，结束多余的 PID 后刷新页面。
+
 `.env` 要点：
 
 - `OPENAI_API_KEY`（DeepSeek 等）；或 `LLM_PROVIDER=ollama`
