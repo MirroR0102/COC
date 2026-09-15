@@ -30,18 +30,27 @@ def skill_check(
     modifier: int = 0,
     bonus_dice: int = 0,
     penalty_dice: int = 0,
+    *,
+    target: int | None = None,
+    forced_roll: int | None = None,
 ) -> RollResult:
     """COC7 技能/属性检定。
 
-    - 目标值 = clamp(技能值 + 修正, 0, 99)
+    - 目标值 = clamp(技能值 + 修正, 0, 99)；可显式传入 target（如射击长射程）
     - 大成功：出目 1，或技能 ≥ 50 时出目 ≤ 5（简化规则）
     - 大失败：出目 ≥ 96 且未成功
     - 奖励骰：多掷一颗十位骰取最小十位；惩罚骰取最大十位
+    - forced_roll：玩家点击掷骰后注入的出目，禁止再随机
     """
     skill_value = max(0, min(skill_value, 100))
-    target = max(0, min(skill_value + modifier, 99))
+    if target is None:
+        target = max(0, min(skill_value + modifier, 99))
+    else:
+        target = max(0, min(int(target), 99))
 
-    if bonus_dice or penalty_dice:
+    if forced_roll is not None:
+        roll = max(1, min(int(forced_roll), 100))
+    elif bonus_dice or penalty_dice:
         unit = random.randint(0, 9)
         n = (bonus_dice or penalty_dice) + 1
         tens = [random.randint(0, 9) for _ in range(n)]

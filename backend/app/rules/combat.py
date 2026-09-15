@@ -107,15 +107,29 @@ def resolve_melee(
     defender: dict[str, Any],
     weapon: dict[str, Any],
     attacker_db: str = "0",
+    *,
+    attacker_roll: int | None = None,
+    defender_roll: int | None = None,
 ) -> dict[str, Any]:
-    """近战/格斗反击对抗：攻击方 vs 防守方（取 闪避/格斗 较高者）。"""
+    """近战/格斗反击对抗：攻击方 vs 防守方（取 闪避/格斗 较高者）。
+
+    可注入玩家出目；未注入的一侧仍由引擎掷骰（敌人闪避/攻击）。
+    """
     defender_value = max(
         int(defender.get("dodge") or 0),
         int(defender.get("fight") or 0),
         1,
     )
-    a_roll, a_lv = _check(int(attacker_skill))
-    d_roll, d_lv = _check(defender_value)
+    if attacker_roll is None:
+        a_roll, a_lv = _check(int(attacker_skill))
+    else:
+        a_roll = max(1, min(int(attacker_roll), 100))
+        a_lv = success_level(a_roll, int(attacker_skill))
+    if defender_roll is None:
+        d_roll, d_lv = _check(defender_value)
+    else:
+        d_roll = max(1, min(int(defender_roll), 100))
+        d_lv = success_level(d_roll, defender_value)
 
     hit = a_lv >= 2 and (a_lv > d_lv or d_lv == 0)
     result: dict[str, Any] = {
@@ -143,13 +157,19 @@ def resolve_firearm(
     band: str,
     weapon: dict[str, Any],
     db: str = "0",
+    *,
+    player_roll: int | None = None,
 ) -> dict[str, Any]:
     """射击检定：band ∈ {"基础", "长射程"}；长射程按困难难度（目标值减半）。"""
     if band not in ("基础", "长射程"):
         return {"kind": "firearm", "hit": False, "out_of_range": True, "band": band}
 
     target = int(shooter_skill) if band == "基础" else max(1, int(shooter_skill) // 2)
-    roll, level = _check(target)
+    if player_roll is None:
+        roll, level = _check(target)
+    else:
+        roll = max(1, min(int(player_roll), 100))
+        level = success_level(roll, target)
     hit = roll <= target
 
     damage_spec = weapon["damage"]

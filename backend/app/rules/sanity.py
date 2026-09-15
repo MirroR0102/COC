@@ -50,12 +50,22 @@ def split_loss_spec(spec: str) -> tuple[str, str]:
 
 
 def sanity_check(
-    current_san: int, spec: str, bonus_dice: int = 0, penalty_dice: int = 0
+    current_san: int,
+    spec: str,
+    bonus_dice: int = 0,
+    penalty_dice: int = 0,
+    *,
+    forced_roll: int | None = None,
 ) -> dict[str, Any]:
     """一次理智检定：返回骰点、成败、损失与新的 SAN。"""
     current_san = int(current_san)
     success_expr, failure_expr = split_loss_spec(spec)
-    check = skill_check(current_san, bonus_dice=bonus_dice, penalty_dice=penalty_dice)
+    check = skill_check(
+        current_san,
+        bonus_dice=bonus_dice,
+        penalty_dice=penalty_dice,
+        forced_roll=forced_roll,
+    )
     expr = success_expr if check["success"] else failure_expr
     loss = max(0, roll_expr(expr))
     return {
@@ -94,12 +104,15 @@ def evaluate_sanity_event(
     spec: str,
     int_value: int,
     daily_loss_so_far: int = 0,
+    *,
+    forced_roll: int | None = None,
 ) -> dict[str, Any]:
     """一次完整的理智事件：检定 → 损失 → 临时疯狂（INT）→ 不定性疯狂（日阈值）。
 
     返回结构化结果 + 人话日志（logs），调用方负责落库/下发。
+    forced_roll：玩家点击后的理智检定出目；智力检定仍由引擎自动。
     """
-    result = sanity_check(current_san, spec)
+    result = sanity_check(current_san, spec, forced_roll=forced_roll)
     logs = [
         "理智检定：D100={roll} / {target} → {degree}；损失 {loss}（{expr}）→ SAN {before} → {after}".format(
             roll=result["roll"],

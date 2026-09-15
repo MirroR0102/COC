@@ -76,6 +76,20 @@ CHAR = {
 MOB = "[[MOB:邪教徒|hp=11|dodge=30|fight=45|dmg=1D4|db=-1|armor=1|dex=45]]"
 
 with TestClient(app) as client:
+    gm.reset_game_graph()
+
+    def commit_until_done(session_id: str, narrate: str) -> dict:
+        last: dict = {}
+        for _ in range(8):
+            set_reply(narrate)
+            resp = client.post("/api/game/roll", json={"session_id": session_id})
+            check("点击掷骰 200", resp.status_code == 200, resp.text[:240])
+            last = resp.json()
+            if not last.get("awaiting_roll"):
+                return last
+        check("掷骰轮次未失控", False, str(last.get("pending_roll")))
+        return last
+
     # ══════════ 会话 A：战斗链路 ══════════
     r = client.post("/api/sessions", json={"title": f"E2E 战斗 {uuid.uuid4().hex[:6]}", "character": CHAR})
     check("创建会话 A", r.status_code in (200, 201), r.text[:200])
@@ -94,11 +108,14 @@ with TestClient(app) as client:
     check("敌人已入库 combat.active", bool((st.get("combat") or {}).get("active")))
     check("敌人数量 1", len((st.get("combat") or {}).get("enemies") or []) == 1)
 
-    # 第二轮：玩家开枪（战斗轮结算）
+    # 第二轮：玩家开枪（先请掷骰，再出战斗事件）
     set_reply("走廊里枪声炸响，回声层层荡开。")
     r2 = client.post("/api/game/turn", json={"session_id": sid, "action": "我开枪射击那个邪教徒"})
-    check("战斗轮返回 200", r2.status_code == 200, r2.text[:300])
+    check("战斗宣告返回 200", r2.status_code == 200, r2.text[:300])
     b2 = r2.json()
+    check("开战先暂停掷骰", b2.get("awaiting_roll") is True)
+    check("先请攻击/闪避，不出战斗结算", not b2.get("combat_event"))
+    b2 = commit_until_done(sid, "走廊里枪声炸响，回声层层荡开。")
     ev = b2.get("combat_event") or {}
     check("收到战斗事件", isinstance(ev, dict) and int(ev.get("round") or 0) >= 2, str(ev.get("round")))
     check("战斗日志非空", len(ev.get("log") or []) >= 1)
@@ -145,21 +162,43 @@ with TestClient(app) as client:
                 events.setdefault(current, []).append(payload)
 
     check("SSE 含 start/delta/done", all(k in events for k in ("start", "delta", "done")), str(list(events)))
-    san_list = events.get("san") or []
-    check("SSE 含 san 事件", len(san_list) == 1)
-    san: dict = (san_list[0]["san"] if san_list else {}) or {}
-    if san:
-        check("SAN 计算自洽", san.get("san_after") == 55 - int(san.get("loss") or 0))
-        check("SAN 损失 ≥1", int(san.get("loss") or 0) >= 1)
-    vit_list = events.get("vitals") or []
-    check("SSE 含 vitals 事件", len(vit_list) == 1)
-    vit: dict = (vit_list[0].get("vitals") if vit_list else {}) or {}
-    check("vitals.san 与事件一致", vit.get("san") == san.get("san_after"))
+    check("叙事轮先请理智掷骰", bool(events.get("pending_roll") or (events.get("done") or [{}])[0].get("awaiting_roll")))
+    check("点击前不下发 san", not events.get("san"))
     done: dict = (events.get("done") or [{}])[0]
     check("done 文本无标记", "[[" not in (done.get("kp_reply") or ""), repr(done.get("kp_reply"))[:120])
     check("done 文本非空", bool((done.get("kp_reply") or "").strip()))
     joined = "".join(d.get("text") or "" for d in events.get("delta") or [])
     check("delta 累计非空（流式逐字）", bool(joined.strip()))
+
+    set_reply("那恐惧在你胸口沉淀成一块冷铁。")
+    roll_events: dict[str, list[dict]] = {}
+    with client.stream(
+        "POST",
+        "/api/game/roll/stream",
+        json={"session_id": sid2},
+    ) as resp:
+        check("理智掷骰流式 200", resp.status_code == 200)
+        current = "message"
+        for line in resp.iter_lines():
+            if line.startswith("event:"):
+                current = line[6:].strip()
+            elif line.startswith("data:"):
+                try:
+                    payload = json.loads(line[5:].strip())
+                except json.JSONDecodeError:
+                    continue
+                roll_events.setdefault(current, []).append(payload)
+
+    san_list = roll_events.get("san") or []
+    check("SSE 含 san 事件", len(san_list) == 1)
+    san: dict = (san_list[0]["san"] if san_list else {}) or {}
+    if san:
+        check("SAN 计算自洽", san.get("san_after") == 55 - int(san.get("loss") or 0))
+        check("SAN 损失 ≥1", int(san.get("loss") or 0) >= 1)
+    vit_list = roll_events.get("vitals") or []
+    check("SSE 含 vitals 事件", len(vit_list) >= 1)
+    vit: dict = (vit_list[-1].get("vitals") if vit_list else {}) or {}
+    check("vitals.san 与事件一致", vit.get("san") == san.get("san_after"))
 
     with get_session() as db:
         ch2 = crud.get_character(db, char2_id)
@@ -175,6 +214,37 @@ with TestClient(app) as client:
         "KP 回复已入库（无标记）",
         any(m.role == "kp" and m.content and "[[" not in m.content for m in msgs2),
     )
+
+    # ══════════ 会话 C：技能检定须等玩家点击掷骰 ══════════
+    r = client.post("/api/sessions", json={"title": f"E2E 掷骰 {uuid.uuid4().hex[:6]}", "character": CHAR})
+    sid3 = r.json()["session"]["id"]
+    set_reply("你凑近房门，指尖停在黄铜把手上。\n请进行「侦查」检定。")
+    r3 = client.post("/api/game/turn", json={"session_id": sid3, "action": "我仔细侦查房门"})
+    check("宣告行动返回 200", r3.status_code == 200, r3.text[:200])
+    b3 = r3.json()
+    check("尚未出目", b3.get("roll") in (None, {}))
+    check("awaiting_roll", b3.get("awaiting_roll") is True)
+    pending = b3.get("pending_roll") or {}
+    check("pending 技能为侦查", pending.get("skill") == "侦查", str(pending))
+    check("KP 请掷骰而非宣布结果", "请进行" in (b3.get("kp_reply") or "") or "检定" in (b3.get("kp_reply") or ""))
+
+    blocked = client.post("/api/game/turn", json={"session_id": sid3, "action": "我改去聆听"})
+    check("未掷骰前禁止新行动", blocked.status_code == 409, blocked.text[:160])
+
+    set_reply("门锁内侧有新鲜刮痕，像是有人刚从里面出去。")
+    r4 = client.post("/api/game/roll", json={"session_id": sid3})
+    check("点击掷骰返回 200", r4.status_code == 200, r4.text[:300])
+    b4 = r4.json()
+    roll = b4.get("roll") or {}
+    check("规则引擎出目 1–100", 1 <= int(roll.get("roll") or 0) <= 100, str(roll))
+    check("掷骰后不再 awaiting", b4.get("awaiting_roll") is False)
+    check("KP 依据结果叙事", bool((b4.get("kp_reply") or "").strip()))
+    with get_session() as db:
+        st3 = crud.get_state(db, sid3)
+        msgs3 = crud.recent_messages(db, sid3, 50)
+    check("pending 已清除", not st3.get("pending_roll"))
+    check("检定消息已入库", any(m.role == "roll" and (m.roll_data or {}).get("roll") for m in msgs3))
+
 print()
 if FAILED:
     print(f"共 {len(FAILED)} 项失败：")

@@ -1,12 +1,19 @@
 """KP 跑团主图。
 
-图结构（v0.3）：
-    router ──需求检查/战斗──▶ combat ──▶ narrate ──▶ resolve ──▶ END
-      ├─────需要技能检定──▶ roll ──▶ narrate
-      └─────否则────────────────▶ narrate
+图结构（v0.5）：
+    router ──濒死维持──▶ combat ──▶ narrate ──▶ resolve
+      ├─调查/战斗玩家骰/急救──▶ await_roll ──▶ END
+      └─否则──▶ narrate ──▶ resolve ──▶（若有 [[SAN]] 则 pending 后再 END）
 
-- combat：战斗轮结算（玩家攻击/逃离 + 敌人反击 + 濒死维持），数值全部由规则引擎产出；
-- resolve：执行 KP 输出里的系统标记（[[SAN:..]] / [[MOB:..]] / [[COMBAT:END]]）。
+    玩家点击掷骰：
+    router(commit_roll) ──▶ roll ─┬─ 调查 ──▶ narrate ──▶ resolve
+                                 ├─ 战斗 ──▶ combat ─┬─ 仍需闪避 ──▶ await_roll
+                                 │                   └─ 本轮结束 ──▶ narrate
+                                 └─ SAN ──▶ resolve
+
+- 玩家骰（调查/攻击/闪避/逃离/急救/SAN）必须点击后由规则引擎出目；
+- 敌人攻击骰、伤害骰、体质维持仍由引擎自动；
+- resolve：[[SAN]] 只宣布检定；[[MOB]] / [[COMBAT:END]] 立即执行。
 """
 import re
 
@@ -31,7 +38,7 @@ KP_SYSTEM_PROMPT = """你是克苏鲁跑团（CoC 第七版）的守秘人（KP�
 2. 篇幅严格控制在 120~220 字：只写一个场景切片，点到为止，不要铺陈成小说；
    结尾另起一行，用一行给出 2~3 个可行的行动方向
 3. 检定由系统完成：{roll_info} 是本次检定的真实结果，你必须严格依据它叙事，
-   绝不自行编造骰点或检定结论
+   绝不自行编造骰点或检定结论；若写着「尚待玩家掷骰」，禁止提前宣布成功或失败
 4. 不确定的细节可以即兴发挥，但不替玩家做决定，不替玩家说话
 5. 输出纯文本，不要使用 Markdown 标记（如 **、#、- 等）；需要强调时用文字本身
 6. 检定/战斗/理智的结果会以「系统结算记录」形式提供给你（仅供叙事参考）。你的回复
@@ -45,6 +52,15 @@ KP_SYSTEM_PROMPT = """你是克苏鲁跑团（CoC 第七版）的守秘人（KP�
 - 敌对目标出现、需要进入战斗时（每个敌人一行）：[[MOB:名称|hp=11|dodge=30|fight=45|dmg=1D4|db=0|armor=0|dex=50]]
 - 战斗彻底结束（全灭/脱离/停战）时：[[COMBAT:END]]
 战斗中你会收到【战斗简报】（敌我血量与命中结果），你只负责描写画面与后果，绝不自行结算或编造数值。
+"""
+
+CALL_ROLL_PROMPT = """你是克苏鲁跑团（CoC 第七版）的守秘人（KP）。
+玩家正要：{action}
+系统判定需要进行「{skill}」检定（目标值 {target}）。
+
+写 40～90 字：用第二人称点出他们正在尝试的动作，并明确要求进行该项检定。
+禁止写出目、成功/失败、检定结论；禁止编造骰点；禁止 Markdown；禁止系统标记。
+结尾另起一行，只写：请进行「{skill}」检定。
 """
 
 
@@ -274,11 +290,135 @@ def _insanity_blocks_action(action: str, status: dict) -> bool:
     return not any(w in action for w in INSANE_OK_WORDS)
 
 
+PLAYER_ROLL_KINDS = frozenset({"skill", "attack", "dodge", "flee", "first_aid", "san"})
+COMBAT_ROLL_KINDS = frozenset({"attack", "dodge", "flee", "first_aid"})
+
+
+def _pending_from_state(state: GameState) -> dict:
+    """根据行动 / 战斗草稿 / 已有 pending 生成待掷骰信息（不含出目）。"""
+    pending = dict(state.get("pending_roll") or {})
+    if pending.get("kind") in PLAYER_ROLL_KINDS and pending.get("target") is not None:
+        pending.setdefault("skill_value", pending["target"])
+        pending.setdefault("action", (state.get("action") or "").strip())
+        return pending
+
+    action = (pending.get("action") or state.get("action") or "").strip()
+    status = state.get("status") or {}
+    combat = state.get("combat") or {}
+    character = state.get("character") or {}
+    attrs = character.get("attrs") or {}
+
+    if pending.get("kind") == "san" or pending.get("spec"):
+        san = int(character.get("san") or 50)
+        return {
+            "kind": "san",
+            "skill": "理智",
+            "skill_value": san,
+            "target": max(0, min(san, 99)),
+            "action": action,
+            "spec": pending.get("spec") or "",
+        }
+
+    if status.get("dying") and _is_stabilize(action):
+        skill = "急救"
+        value = _skill_value(state, skill)
+        return {
+            "kind": "first_aid",
+            "skill": skill,
+            "skill_value": value,
+            "target": max(0, min(value, 99)),
+            "action": action,
+        }
+
+    if status.get("dying"):
+        return {}
+
+    if combat.get("active") and action and not status.get("dying"):
+        draft = combat.get("draft") or {}
+        queue = list(draft.get("dodge_queue") or [])
+        if queue:
+            foe = queue[0]
+            value = _skill_value(state, "闪避")
+            return {
+                "kind": "dodge",
+                "skill": "闪避",
+                "skill_value": value,
+                "target": max(0, min(value, 99)),
+                "action": action,
+                "foe": foe,
+            }
+        if _is_flee(action):
+            value = int(attrs.get("敏捷") or 50)
+            return {
+                "kind": "flee",
+                "skill": "敏捷",
+                "skill_value": value,
+                "target": max(0, min(value, 99)),
+                "action": action,
+            }
+        if _is_attack(action):
+            weapon_name = _pick_weapon(action)
+            weapon = COMBAT.WEAPONS[weapon_name]
+            skill = weapon["skill"]
+            value = _skill_value(state, skill)
+            band = "近战" if weapon.get("melee") else (
+                "长射程" if ("远" in action or "长" in action) else "基础"
+            )
+            target = value if band != "长射程" else max(1, value // 2)
+            enemies = combat.get("enemies") or []
+            foe = next((e for e in enemies if e.get("status") == "alive" and e["name"] in action), None) \
+                or next((e for e in enemies if e.get("status") == "alive"), None)
+            return {
+                "kind": "attack",
+                "skill": skill,
+                "skill_value": value,
+                "target": max(0, min(int(target), 99)),
+                "action": action,
+                "weapon": weapon_name,
+                "band": band,
+                "foe": (foe or {}).get("name") or "",
+            }
+        value = _skill_value(state, "闪避")
+        living = [e for e in (combat.get("enemies") or []) if e.get("status") == "alive"]
+        foe = living[0]["name"] if living else ""
+        return {
+            "kind": "dodge",
+            "skill": "闪避",
+            "skill_value": value,
+            "target": max(0, min(value, 99)),
+            "action": action,
+            "foe": foe,
+        }
+
+    skill = pending.get("skill") or _match_skill(action) or "侦查"
+    value = _skill_value(state, skill)
+    return {
+        "kind": "skill",
+        "skill": skill,
+        "skill_value": value,
+        "target": max(0, min(int(value), 99)),
+        "action": action,
+    }
+
+
 def _router(state: GameState) -> GameState:
-    """路由节点：决定本轮走 战斗结算 / 技能检定 / 直接叙事。
+    """路由节点：决定本轮走 战斗结算 / 等待掷骰 / 技能检定 / 直接叙事。
 
     临时疯狂轮数在此扣减（narrate 之前），KP 能看到正确剩余轮数与「刚结束」提示。
+    玩家确认掷骰（commit_roll）时不再扣轮，沿用宣告行动那一轮已经扣过的状态。
     """
+    if state.get("commit_roll"):
+        pending = state.get("pending_roll") or {}
+        has_pending = bool(
+            pending.get("kind") or pending.get("skill") or pending.get("action") or pending.get("spec")
+        )
+        return {
+            **state,
+            "action": (pending.get("action") or state.get("action") or "").strip(),
+            "route": "roll" if has_pending else "narrate",
+            "needs_roll": has_pending,
+        }
+
     action = (state.get("action") or "").strip()
     status = dict(state.get("status") or {})
     status.pop("insanity_just_ended", None)
@@ -303,19 +443,27 @@ def _router(state: GameState) -> GameState:
         }
 
     if status.get("dying") or (combat.get("active") and action):
+        if status.get("dying") and not status.get("dead") and not _is_stabilize(action):
+            return {
+                **state,
+                "status": status,
+                "sys_notes": notes,
+                "route": "combat",
+                "needs_roll": False,
+            }
         return {
             **state,
             "status": status,
             "sys_notes": notes,
-            "route": "combat",
-            "needs_roll": False,
+            "route": "await_roll",
+            "needs_roll": True,
         }
     needs_roll = bool(action) and _match_skill(action) is not None
     return {
         **state,
         "status": status,
         "sys_notes": notes,
-        "route": "roll" if needs_roll else "narrate",
+        "route": "await_roll" if needs_roll else "narrate",
         "needs_roll": needs_roll,
     }
 
@@ -323,26 +471,132 @@ def _router(state: GameState) -> GameState:
 def _roll(state: GameState) -> GameState:
     """检定节点：调用 COC7 规则引擎产出真实骰点（LLM 无权编造）。
 
-    技能值取自角色卡，未列出该技能时用 COC7 基础值。
+    必须在玩家确认掷骰之后调用；目标值以 pending_roll 为准（含射击长射程减半）。
     """
-    action = state.get("action") or ""
-    skill = _match_skill(action) or "侦查"
-    result = skill_check(_skill_value(state, skill))
+    pending = _pending_from_state(state)
+    skill = pending.get("skill") or "侦查"
+    skill_value = int(pending.get("skill_value") or pending.get("target") or _skill_value(state, skill))
+    target = int(pending.get("target") if pending.get("target") is not None else skill_value)
+    result = skill_check(skill_value, target=target)
     result["skill_name"] = skill
-    return {**state, "roll": result, "phase": "roll"}
+    result["kind"] = pending.get("kind") or "skill"
+    if pending.get("spec"):
+        result["spec"] = pending["spec"]
+    if pending.get("weapon"):
+        result["weapon"] = pending["weapon"]
+    if pending.get("band"):
+        result["band"] = pending["band"]
+    if pending.get("foe"):
+        result["foe"] = pending["foe"]
+    return {**state, "roll": result, "pending_roll": None, "phase": "roll"}
 
 
-def _combat_turn(state: GameState) -> GameState:
-    """战斗节点：玩家攻击/逃离/急救 → 敌人按先攻反击 → 濒死维持，全部由规则引擎结算。"""
-    character = dict(state.get("character") or {})
-    attrs = character.get("attrs") or {}
-    combat = dict(state.get("combat") or {})
-    enemies = [dict(e) for e in (combat.get("enemies") or [])]
-    status = dict(state.get("status") or {})
-    action = state.get("action") or ""
-    logs: list[str] = []
+def _call_roll_text(pending: dict) -> str:
+    """战斗 / SAN 用短模板请玩家掷骰（调查检定仍走 LLM）。"""
+    skill = pending.get("skill") or "技能"
+    target = pending.get("target") or "?"
+    kind = pending.get("kind") or "skill"
+    foe = pending.get("foe") or "敌人"
+    weapon = pending.get("weapon") or ""
+    if kind == "dodge":
+        return f"{foe}向你攻来——请进行「闪避」检定。目标值 {target}。骰子尚未落下。\n请进行「闪避」检定。"
+    if kind == "attack":
+        extra = f"（{weapon}）" if weapon else ""
+        return (
+            f"你握紧武器准备出手{extra}——请进行「{skill}」检定。"
+            f"目标值 {target}。骰子尚未落下。\n请进行「{skill}」检定。"
+        )
+    if kind == "flee":
+        return f"你想从这场厮杀里脱身——请进行「敏捷」检定。目标值 {target}。\n请进行「敏捷」检定。"
+    if kind == "first_aid":
+        return f"血还在涌——请进行「急救」检定。目标值 {target}。\n请进行「急救」检定。"
+    if kind == "san":
+        return f"眼前的景象撕扯着神智——请进行理智检定。目标值 {target}。\n请进行「理智」检定。"
+    return (
+        f"你正要把这件事付诸行动——请进行「{skill}」检定。"
+        f"目标值 {target}。骰子尚未落下，结果无人知晓。\n"
+        f"请进行「{skill}」检定。"
+    )
 
-    # 濒死/死亡期间不自动重开战斗（避免急救成功后立刻挨打）
+
+async def _await_roll(state: GameState) -> GameState:
+    """暂停节点：只宣布需要哪项检定，绝不掷骰。出目留给玩家点击后的 roll 节点。"""
+    pending = _pending_from_state(state)
+    skill, target, action = pending["skill"], pending["target"], pending["action"]
+    kind = pending.get("kind") or "skill"
+    fallback = _call_roll_text(pending)
+    reply = fallback
+    if kind == "skill":
+        messages = [
+            SystemMessage(content=CALL_ROLL_PROMPT.format(action=action, skill=skill, target=target)),
+            *[
+                HumanMessage(content=m["content"])
+                if m.get("role") == "user"
+                else AIMessage(content=m["content"])
+                for m in (state.get("history") or [])[-4:]
+            ],
+            HumanMessage(content=f"玩家行动：{action}"),
+        ]
+        try:
+            if not llm_available():
+                reply = fallback
+            else:
+                parts: list[str] = []
+                async for piece in get_llm().astream(messages):
+                    if isinstance(piece.content, str):
+                        parts.append(piece.content)
+                reply = "".join(parts).strip() or fallback
+        except Exception as exc:
+            reply = f"{fallback}\n（守秘人略一迟疑：{exc}）"
+
+    clean_reply, _markers = parse_markers(reply)
+    if not clean_reply:
+        clean_reply = fallback
+    return {
+        **state,
+        "pending_roll": pending,
+        "kp_reply": clean_reply,
+        "markers": [],
+        "phase": "await_roll",
+    }
+
+
+def _living_enemies(enemies: list[dict]) -> list[dict]:
+    return [e for e in enemies if e.get("status") == "alive"]
+
+
+def _enemy_public(enemies: list[dict]) -> list[dict]:
+    return [
+        {"name": e["name"], "hp": e.get("hp"), "hp_max": e.get("hp_max"), "status": e.get("status", "alive")}
+        for e in enemies
+    ]
+
+
+def _player_public(character: dict, status: dict) -> dict:
+    return {
+        "hp": character.get("hp"),
+        "hp_max": character.get("hp_max"),
+        "status": (
+            "dead" if status.get("dead") else
+            "dying" if status.get("dying") else
+            "unconscious" if status.get("unconscious") else "ok"
+        ),
+    }
+
+
+def _dodge_pending(state: GameState, action: str, foe: str) -> dict:
+    value = _skill_value(state, "闪避")
+    return {
+        "kind": "dodge",
+        "skill": "闪避",
+        "skill_value": value,
+        "target": max(0, min(value, 99)),
+        "action": action,
+        "foe": foe,
+    }
+
+
+def _ensure_combat_active(combat: dict, enemies: list[dict], status: dict) -> dict:
     was_dying = bool(status.get("dying") or status.get("dead"))
     if (
         not was_dying
@@ -358,11 +612,17 @@ def _combat_turn(state: GameState) -> GameState:
     combat.setdefault("status", "fighting")
     combat.setdefault("round", 1)
     combat["enemies"] = enemies
+    return combat
 
+
+def _init_combat_draft(combat: dict, character: dict, enemies: list[dict], action: str, status: dict) -> dict:
+    draft = dict(combat.get("draft") or {})
+    if draft.get("logs") is not None:
+        return draft
+    attrs = character.get("attrs") or {}
     gun_ready = _pick_weapon(action) in COMBAT.WEAPONS and not COMBAT.WEAPONS.get(
         _pick_weapon(action), {}
     ).get("melee", False)
-    # 先攻简报（玩家 + 存活敌人）；濒死结算轮不展示先攻
     order = COMBAT.initiative_order(
         [
             {
@@ -383,36 +643,157 @@ def _combat_turn(state: GameState) -> GameState:
             ],
         ]
     )
-    if order and combat.get("active") and not was_dying:
+    logs: list[str] = []
+    if order and combat.get("active") and not status.get("dying"):
         order_text = " → ".join(f"{a['name']}({a['initiative']})" for a in order)
         logs.append(f"先攻顺序：{order_text}")
+    return {
+        "logs": logs,
+        "player_attack": None,
+        "enemy_attacks": [],
+        "dodge_queue": [],
+        "initiative": [
+            {"name": a["name"], "initiative": a["initiative"], "is_player": bool(a.get("is_player"))}
+            for a in order
+        ],
+        "action": action,
+    }
 
-    # ── 濒死：急救可稳定；否则每轮体质维持（本轮不再进入攻击/反击）──
-    if status.get("dying") and not status.get("dead"):
-        if _is_stabilize(action):
-            aid = skill_check(_skill_value(state, "急救"))
-            if aid["success"]:
-                status["dying"] = False
-                character["hp"] = max(1, int(character.get("hp") or 0))
+
+def _finish_combat_round(
+    state: GameState,
+    character: dict,
+    combat: dict,
+    status: dict,
+    enemies: list[dict],
+    draft: dict,
+    *,
+    kind: str | None = None,
+) -> GameState:
+    logs = list(draft.get("logs") or [])
+    if combat.get("active") and enemies and all(e.get("status") != "alive" for e in enemies):
+        combat["active"] = False
+        combat["status"] = "cleared"
+        logs.append("敌人全部倒下，战斗结束")
+    combat["enemies"] = enemies
+    combat["round"] = int(combat.get("round") or 1) + (1 if combat.get("active") else 0)
+    combat["initiative"] = draft.get("initiative") or []
+    combat.pop("draft", None)
+    event = {
+        "round": int(combat.get("round") or 1),
+        "kind": kind,
+        "player_attack": draft.get("player_attack"),
+        "enemy_attacks": draft.get("enemy_attacks") or [],
+        "initiative": combat.get("initiative") or [],
+        "enemies": _enemy_public(enemies),
+        "player": _player_public(character, status),
+        "log": logs,
+    }
+    return {
+        **state,
+        "character": character,
+        "combat": combat,
+        "status": status,
+        "combat_event": event,
+        "pending_roll": None,
+        "phase": "combat",
+    }
+
+
+def _pause_for_dodge(
+    state: GameState,
+    character: dict,
+    combat: dict,
+    status: dict,
+    enemies: list[dict],
+    draft: dict,
+    action: str,
+    queue: list[str] | None = None,
+) -> GameState:
+    if queue is None:
+        queue = [e["name"] for e in _living_enemies(enemies)]
+    if not queue:
+        return _finish_combat_round(state, character, combat, status, enemies, draft)
+    draft["dodge_queue"] = queue
+    combat["draft"] = draft
+    combat["enemies"] = enemies
+    foe = queue[0]
+    return {
+        **state,
+        "character": character,
+        "combat": combat,
+        "status": status,
+        "pending_roll": _dodge_pending(state, action, foe),
+        "combat_event": None,
+        "phase": "await_roll",
+    }
+
+
+def _apply_enemy_swing(
+    state: GameState,
+    character: dict,
+    status: dict,
+    combat: dict,
+    enemy: dict,
+    dodge_roll: int,
+    logs: list[str],
+) -> dict:
+    """用玩家闪避出目结算一次敌人攻击；敌人攻击骰仍由引擎掷。"""
+    player_dodge = _skill_value(state, "闪避")
+    attrs = character.get("attrs") or {}
+    adv_weapon = {"damage": enemy.get("dmg") or "1D3", "add_db": True}
+    er = COMBAT.resolve_melee(
+        int(enemy.get("fight") or 40),
+        {"dodge": player_dodge, "fight": 0},
+        adv_weapon,
+        str(enemy.get("db") or "0"),
+        defender_roll=dodge_roll,
+    )
+    entry: dict = {"name": enemy["name"], "hit": False}
+    if er.get("hit"):
+        dmg = int(er["damage"]["total"])
+        applied = COMBAT.apply_damage(int(character.get("hp") or 0), dmg, 0)
+        character["hp"] = applied["hp_after"]
+        entry.update({"hit": True, "damage": applied["damage"], "breakdown": er["damage"]["breakdown"]})
+        logs.append(f"{enemy['name']}击中你：伤害 {applied['damage']}，你的 HP {character['hp']}/{character.get('hp_max')}")
+        if COMBAT.is_major_wound(applied["damage"], int(character.get("hp_max") or 1)):
+            cc = COMBAT.con_check(int(attrs.get("体质") or 50))
+            if not cc["success"]:
+                status["unconscious"] = True
                 combat["active"] = False
-                combat["status"] = "stabilized"
-                logs.append(
-                    f"急救：D100={aid['roll']} ≤ {aid['target']} —— 伤势稳定下来，脱离濒死"
-                )
+                combat["status"] = "knockout"
+                logs.append("这是重伤！体质检定失败，你眼前一黑，昏了过去")
             else:
-                logs.append(
-                    f"急救：D100={aid['roll']} > {aid['target']} —— 止血失败，生命仍在流失"
-                )
-                cc = COMBAT.con_check(int(attrs.get("体质") or 50))
-                if cc["success"]:
-                    logs.append(f"濒死维持：体质检定 D100={cc['roll']} ≤ {cc['target']} —— 你还剩最后一口气")
-                else:
-                    status["dead"] = True
-                    character["hp"] = 0
-                    combat["active"] = False
-                    combat["status"] = "player_dead"
-                    logs.append(f"濒死维持：体质检定 D100={cc['roll']} > {cc['target']} —— 你倒下了")
+                logs.append("这是重伤！体质检定成功，你咬牙撑住了")
+        if character["hp"] <= 0 and not status.get("dead"):
+            status["dying"] = True
+            combat["active"] = False
+            combat["status"] = "player_dying"
+            logs.append("你的生命值归零——濒死，必须有人稳定伤情，否则每轮体质检定决定生死")
+    else:
+        logs.append(f"{enemy['name']}的攻击被你闪开")
+    return entry
+
+
+def _combat_dying(state: GameState, character: dict, combat: dict, status: dict, enemies: list[dict], action: str) -> GameState:
+    """濒死：急救用玩家出目；否则每轮体质维持（引擎自动）。"""
+    attrs = character.get("attrs") or {}
+    roll = state.get("roll") or {}
+    logs: list[str] = []
+    if _is_stabilize(action) or roll.get("kind") == "first_aid":
+        aid = roll if roll.get("kind") == "first_aid" else skill_check(_skill_value(state, "急救"))
+        if aid.get("success"):
+            status["dying"] = False
+            character["hp"] = max(1, int(character.get("hp") or 0))
+            combat["active"] = False
+            combat["status"] = "stabilized"
+            logs.append(
+                f"急救：D100={aid['roll']} ≤ {aid['target']} —— 伤势稳定下来，脱离濒死"
+            )
         else:
+            logs.append(
+                f"急救：D100={aid['roll']} > {aid['target']} —— 止血失败，生命仍在流失"
+            )
             cc = COMBAT.con_check(int(attrs.get("体质") or 50))
             if cc["success"]:
                 logs.append(f"濒死维持：体质检定 D100={cc['roll']} ≤ {cc['target']} —— 你还剩最后一口气")
@@ -422,167 +803,26 @@ def _combat_turn(state: GameState) -> GameState:
                 combat["active"] = False
                 combat["status"] = "player_dead"
                 logs.append(f"濒死维持：体质检定 D100={cc['roll']} > {cc['target']} —— 你倒下了")
-
-        # 濒死轮只做维持/急救，不进入攻击与敌人反击
-        event = {
-            "round": int(combat.get("round") or 1),
-            "kind": "dying",
-            "player_attack": None,
-            "enemy_attacks": [],
-            "initiative": [],
-            "enemies": [
-                {"name": e["name"], "hp": e.get("hp"), "hp_max": e.get("hp_max"), "status": e.get("status", "alive")}
-                for e in enemies
-            ],
-            "player": {
-                "hp": character.get("hp"),
-                "hp_max": character.get("hp_max"),
-                "status": (
-                    "dead" if status.get("dead") else
-                    "dying" if status.get("dying") else "ok"
-                ),
-            },
-            "log": logs,
-        }
-        combat["enemies"] = enemies
-        return {
-            **state,
-            "character": character,
-            "combat": combat,
-            "status": status,
-            "combat_event": event,
-            "phase": "combat",
-        }
-
-    player_attack = None
-    enemy_attacks: list[dict] = []
-
-    if not status.get("dead") and not status.get("unconscious") and combat.get("active"):
-        if _is_flee(action):
-            dex = int(attrs.get("敏捷") or 50)
-            flee = skill_check(dex)
-            if flee["success"]:
-                combat["active"] = False
-                combat["status"] = "escaped"
-                status["escaped"] = True
-                logs.append(f"脱离战斗：敏捷检定 D100={flee['roll']} ≤ {dex} 成功，你突出了包围")
-            else:
-                logs.append(f"脱离战斗：敏捷检定 D100={flee['roll']} > {dex} 失败，你被拦住了")
-        elif _is_attack(action):
-            weapon_name = _pick_weapon(action)
-            weapon = COMBAT.WEAPONS[weapon_name]
-            target = next((e for e in enemies if e.get("status") == "alive" and e["name"] in action), None) \
-                or next((e for e in enemies if e.get("status") == "alive"), None)
-            if target is None:
-                logs.append("已经没有可以攻击的目标了")
-            else:
-                skill_name = weapon["skill"]
-                skill_val = _skill_value(state, skill_name)
-                if weapon.get("melee"):
-                    res = COMBAT.resolve_melee(
-                        skill_val,
-                        {"dodge": int(target.get("dodge") or 0), "fight": int(target.get("fight") or 0)},
-                        weapon,
-                        _character_db(character),
-                    )
-                    band = "近战"
-                else:
-                    band = "长射程" if ("远" in action or "长" in action) else "基础"
-                    res = COMBAT.resolve_firearm(skill_val, band, weapon)
-                if res.get("hit"):
-                    dmg = int(res["damage"]["total"])
-                    applied = COMBAT.apply_damage(int(target.get("hp") or 0), dmg, int(target.get("armor") or 0))
-                    target["hp"] = applied["hp_after"]
-                    if target["hp"] <= 0:
-                        target["status"] = "dead"
-                    player_attack = {
-                        "weapon": weapon_name, "band": band, "target": target["name"],
-                        "damage": applied["damage"], "target_hp": target["hp"],
-                        "target_hp_max": target.get("hp_max"), "breakdown": res["damage"]["breakdown"],
-                    }
-                    logs.append(
-                        f"你使用{weapon_name}命中了{target['name']}：伤害 {applied['damage']}（{res['damage']['breakdown']}），"
-                        f"对方 HP {target['hp']}/{target.get('hp_max')}" + ("，已倒下" if target["status"] == "dead" else "")
-                    )
-                else:
-                    player_attack = {"weapon": weapon_name, "band": band, "target": target["name"], "hit": False}
-                    logs.append(f"你使用{weapon_name}的攻击落空了")
-
-        # ── 敌人反击：按先攻（DEX）从高到低 ──
-        if combat.get("active") and not status.get("dead"):
-            player_dodge = _skill_value(state, "闪避")
-            enemy_order = [
-                e for e in sorted(
-                    enemies,
-                    key=lambda x: COMBAT.initiative(int(x.get("dex") or 50), False),
-                    reverse=True,
-                )
-                if e.get("status") == "alive"
-            ]
-            for enemy in enemy_order:
-                adv_weapon = {"damage": enemy.get("dmg") or "1D3", "add_db": True}
-                er = COMBAT.resolve_melee(
-                    int(enemy.get("fight") or 40),
-                    {"dodge": player_dodge, "fight": 0},
-                    adv_weapon,
-                    str(enemy.get("db") or "0"),
-                )
-                entry = {"name": enemy["name"], "hit": False}
-                if er.get("hit"):
-                    dmg = int(er["damage"]["total"])
-                    applied = COMBAT.apply_damage(int(character.get("hp") or 0), dmg, 0)
-                    character["hp"] = applied["hp_after"]
-                    entry.update({"hit": True, "damage": applied["damage"], "breakdown": er["damage"]["breakdown"]})
-                    logs.append(f"{enemy['name']}击中你：伤害 {applied['damage']}，你的 HP {character['hp']}/{character.get('hp_max')}")
-                    if COMBAT.is_major_wound(applied["damage"], int(character.get("hp_max") or 1)):
-                        cc = COMBAT.con_check(int(attrs.get("体质") or 50))
-                        if not cc["success"]:
-                            status["unconscious"] = True
-                            combat["active"] = False
-                            combat["status"] = "knockout"
-                            logs.append("这是重伤！体质检定失败，你眼前一黑，昏了过去")
-                        else:
-                            logs.append("这是重伤！体质检定成功，你咬牙撑住了")
-                    if character["hp"] <= 0 and not status.get("dead"):
-                        status["dying"] = True
-                        combat["active"] = False
-                        combat["status"] = "player_dying"
-                        logs.append("你的生命值归零——濒死，必须有人稳定伤情，否则每轮体质检定决定生死")
-                else:
-                    logs.append(f"{enemy['name']}的攻击被你闪开")
-                enemy_attacks.append(entry)
-
-        # ── 敌人全灭 → 战斗自动结束 ──
-        if combat.get("active") and enemies and all(e.get("status") != "alive" for e in enemies):
+    else:
+        cc = COMBAT.con_check(int(attrs.get("体质") or 50))
+        if cc["success"]:
+            logs.append(f"濒死维持：体质检定 D100={cc['roll']} ≤ {cc['target']} —— 你还剩最后一口气")
+        else:
+            status["dead"] = True
+            character["hp"] = 0
             combat["active"] = False
-            combat["status"] = "cleared"
-            logs.append("敌人全部倒下，战斗结束")
+            combat["status"] = "player_dead"
+            logs.append(f"濒死维持：体质检定 D100={cc['roll']} > {cc['target']} —— 你倒下了")
 
     combat["enemies"] = enemies
-    combat["round"] = int(combat.get("round") or 1) + (1 if combat.get("active") else 0)
-    if order:
-        combat["initiative"] = [
-            {"name": a["name"], "initiative": a["initiative"], "is_player": bool(a.get("is_player"))}
-            for a in order
-        ]
-
     event = {
         "round": int(combat.get("round") or 1),
-        "player_attack": player_attack,
-        "enemy_attacks": enemy_attacks,
-        "initiative": combat.get("initiative") or [],
-        "enemies": [
-            {"name": e["name"], "hp": e.get("hp"), "hp_max": e.get("hp_max"), "status": e.get("status", "alive")}
-            for e in enemies
-        ],
-        "player": {
-            "hp": character.get("hp"), "hp_max": character.get("hp_max"),
-            "status": (
-                "dead" if status.get("dead") else
-                "dying" if status.get("dying") else
-                "unconscious" if status.get("unconscious") else "ok"
-            ),
-        },
+        "kind": "dying",
+        "player_attack": None,
+        "enemy_attacks": [],
+        "initiative": [],
+        "enemies": _enemy_public(enemies),
+        "player": _player_public(character, status),
         "log": logs,
     }
     return {
@@ -591,12 +831,146 @@ def _combat_turn(state: GameState) -> GameState:
         "combat": combat,
         "status": status,
         "combat_event": event,
+        "pending_roll": None,
         "phase": "combat",
     }
 
 
+def _combat_turn(state: GameState) -> GameState:
+    """战斗节点：使用玩家点击后的出目结算攻击/闪避/逃离/急救；敌人骰与伤害骰仍由引擎掷。"""
+    character = dict(state.get("character") or {})
+    combat = dict(state.get("combat") or {})
+    enemies = [dict(e) for e in (combat.get("enemies") or [])]
+    status = dict(state.get("status") or {})
+    action = state.get("action") or ""
+    roll = state.get("roll") or {}
+    kind = roll.get("kind") or ""
+
+    combat = _ensure_combat_active(combat, enemies, status)
+    enemies = combat["enemies"]
+
+    if status.get("dying") and not status.get("dead"):
+        return _combat_dying(state, character, combat, status, enemies, action)
+
+    draft = _init_combat_draft(combat, character, enemies, action, status)
+    logs = list(draft.get("logs") or [])
+
+    if kind == "flee":
+        dex = int((character.get("attrs") or {}).get("敏捷") or 50)
+        if roll.get("success"):
+            combat["active"] = False
+            combat["status"] = "escaped"
+            status["escaped"] = True
+            logs.append(f"脱离战斗：敏捷检定 D100={roll['roll']} ≤ {dex} 成功，你突出了包围")
+            draft["logs"] = logs
+            return _finish_combat_round(state, character, combat, status, enemies, draft)
+        logs.append(f"脱离战斗：敏捷检定 D100={roll['roll']} > {dex} 失败，你被拦住了")
+        draft["logs"] = logs
+        if combat.get("active") and _living_enemies(enemies):
+            return _pause_for_dodge(state, character, combat, status, enemies, draft, action)
+        return _finish_combat_round(state, character, combat, status, enemies, draft)
+
+    if kind == "attack":
+        weapon_name = roll.get("weapon") or _pick_weapon(action)
+        weapon = COMBAT.WEAPONS[weapon_name]
+        target = next((e for e in enemies if e.get("status") == "alive" and e["name"] == roll.get("foe")), None) \
+            or next((e for e in enemies if e.get("status") == "alive" and e["name"] in action), None) \
+            or next((e for e in enemies if e.get("status") == "alive"), None)
+        player_attack = None
+        if target is None:
+            logs.append("已经没有可以攻击的目标了")
+        else:
+            skill_val = _skill_value(state, weapon["skill"])
+            player_d100 = int(roll.get("roll") or 0)
+            if weapon.get("melee"):
+                res = COMBAT.resolve_melee(
+                    skill_val,
+                    {"dodge": int(target.get("dodge") or 0), "fight": int(target.get("fight") or 0)},
+                    weapon,
+                    _character_db(character),
+                    attacker_roll=player_d100,
+                )
+                band = "近战"
+            else:
+                band = roll.get("band") or ("长射程" if ("远" in action or "长" in action) else "基础")
+                res = COMBAT.resolve_firearm(skill_val, band, weapon, player_roll=player_d100)
+            if res.get("hit"):
+                dmg = int(res["damage"]["total"])
+                applied = COMBAT.apply_damage(int(target.get("hp") or 0), dmg, int(target.get("armor") or 0))
+                target["hp"] = applied["hp_after"]
+                if target["hp"] <= 0:
+                    target["status"] = "dead"
+                player_attack = {
+                    "weapon": weapon_name, "band": band, "target": target["name"],
+                    "damage": applied["damage"], "target_hp": target["hp"],
+                    "target_hp_max": target.get("hp_max"), "breakdown": res["damage"]["breakdown"],
+                }
+                logs.append(
+                    f"你使用{weapon_name}命中了{target['name']}：伤害 {applied['damage']}（{res['damage']['breakdown']}），"
+                    f"对方 HP {target['hp']}/{target.get('hp_max')}" + ("，已倒下" if target["status"] == "dead" else "")
+                )
+            else:
+                player_attack = {"weapon": weapon_name, "band": band, "target": target["name"], "hit": False}
+                logs.append(f"你使用{weapon_name}的攻击落空了")
+        draft["player_attack"] = player_attack
+        draft["logs"] = logs
+        if combat.get("active") and not status.get("dead") and _living_enemies(enemies):
+            return _pause_for_dodge(state, character, combat, status, enemies, draft, action)
+        return _finish_combat_round(state, character, combat, status, enemies, draft)
+
+    if kind == "dodge":
+        queue = list(draft.get("dodge_queue") or [])
+        if not queue:
+            queue = [e["name"] for e in _living_enemies(enemies)]
+        foe_name = roll.get("foe") or (queue[0] if queue else "")
+        enemy = next((e for e in enemies if e.get("status") == "alive" and e["name"] == foe_name), None)
+        if enemy is None:
+            enemy = next((e for e in _living_enemies(enemies) if e["name"] in queue), None)
+        attacks = list(draft.get("enemy_attacks") or [])
+        if enemy is not None and combat.get("active") and not status.get("dead") and not status.get("unconscious"):
+            attacks.append(
+                _apply_enemy_swing(state, character, status, combat, enemy, int(roll.get("roll") or 0), logs)
+            )
+            queue = [n for n in queue if n != enemy["name"]]
+        draft["enemy_attacks"] = attacks
+        draft["logs"] = logs
+        draft["dodge_queue"] = queue
+        still_fighting = bool(
+            combat.get("active")
+            and not status.get("dead")
+            and not status.get("unconscious")
+            and not status.get("dying")
+        )
+        if still_fighting and queue:
+            return _pause_for_dodge(state, character, combat, status, enemies, draft, action, queue)
+        return _finish_combat_round(state, character, combat, status, enemies, draft)
+
+    # 无玩家骰的战斗轮（不应常见）：直接结束本轮草稿
+    draft["logs"] = logs
+    return _finish_combat_round(state, character, combat, status, enemies, draft)
+
+
+def _apply_san_result(character: dict, status: dict, daily: int, event: dict) -> tuple[dict, dict, int]:
+    character["san"] = event["san_after"]
+    daily = event["daily"]["after"]
+    bout = event.get("bout") or {}
+    if bout.get("success") and int(bout.get("rounds") or 0) > 0:
+        status["insanity"] = {
+            "kind": "temporary",
+            "remaining": int(bout["rounds"]),
+            "total": int(bout["rounds"]),
+            "symptom": bout.get("symptom") or SANITY.pick_bout_symptom(),
+        }
+    if event.get("daily", {}).get("indefinite"):
+        status["indefinite_insanity"] = True
+    return character, status, daily
+
+
 def _resolve(state: GameState) -> GameState:
-    """结算节点：执行 KP 输出的系统标记（SAN 检定 / 敌人登场 / 战斗结束）。"""
+    """结算节点：执行 KP 输出的系统标记（SAN 检定 / 敌人登场 / 战斗结束）。
+
+    SAN 标记只宣布需要理智检定，出目等玩家点击后再结算。
+    """
     markers = state.get("markers") or []
     character = dict(state.get("character") or {})
     attrs = character.get("attrs") or {}
@@ -604,32 +978,36 @@ def _resolve(state: GameState) -> GameState:
     status = dict(state.get("status") or {})
     daily = int(state.get("daily_san_loss") or 0)
     san_event = None
+    pending_roll = None
+    roll = state.get("roll") or {}
+
+    if roll.get("kind") == "san" and roll.get("spec"):
+        try:
+            san_event = SANITY.evaluate_sanity_event(
+                int(character.get("san") or 50),
+                str(roll.get("spec")),
+                int(attrs.get("智力") or 50),
+                daily,
+                forced_roll=int(roll.get("roll") or 0),
+            )
+            character, status, daily = _apply_san_result(character, status, daily, san_event)
+        except Exception:
+            san_event = None
 
     for marker in markers:
         kind, args = marker.get("kind"), marker.get("args", "")
         if kind == "SAN":
-            try:
-                event = SANITY.evaluate_sanity_event(
-                    int(character.get("san") or 50),
-                    args,
-                    int(attrs.get("智力") or 50),
-                    daily,
-                )
-            except Exception:
+            if san_event is not None:
                 continue
-            character["san"] = event["san_after"]
-            daily = event["daily"]["after"]
-            san_event = event
-            bout = event.get("bout") or {}
-            if bout.get("success") and int(bout.get("rounds") or 0) > 0:
-                status["insanity"] = {
-                    "kind": "temporary",
-                    "remaining": int(bout["rounds"]),
-                    "total": int(bout["rounds"]),
-                    "symptom": bout.get("symptom") or SANITY.pick_bout_symptom(),
-                }
-            if event.get("daily", {}).get("indefinite"):
-                status["indefinite_insanity"] = True
+            san = int(character.get("san") or 50)
+            pending_roll = {
+                "kind": "san",
+                "skill": "理智",
+                "skill_value": san,
+                "target": max(0, min(san, 99)),
+                "action": (state.get("action") or "").strip(),
+                "spec": args,
+            }
         elif kind == "MOB":
             if not combat.get("active"):
                 combat = {"active": True, "round": 1, "enemies": [], "status": "fighting"}
@@ -639,7 +1017,6 @@ def _resolve(state: GameState) -> GameState:
                 combat["active"] = False
                 combat["status"] = "ended"
 
-    # 临时疯狂轮数已在 router 扣减；本回合刚触发的 bout 从下一轮开始计
     return {
         **state,
         "character": character,
@@ -647,7 +1024,8 @@ def _resolve(state: GameState) -> GameState:
         "status": status,
         "daily_san_loss": daily,
         "san_event": san_event,
-        "phase": "end",
+        "pending_roll": pending_roll,
+        "phase": "await_roll" if pending_roll else "end",
     }
 
 
@@ -806,13 +1184,30 @@ async def _narrate(state: GameState) -> GameState:
 _game_graph = None
 
 
+def _after_roll(state: GameState) -> str:
+    kind = (state.get("roll") or {}).get("kind") or "skill"
+    if kind in COMBAT_ROLL_KINDS:
+        return "combat"
+    if kind == "san":
+        return "resolve"
+    return "narrate"
+
+
+def _after_combat(state: GameState) -> str:
+    pending = state.get("pending_roll") or {}
+    if pending.get("kind") or pending.get("skill"):
+        return "await_roll"
+    return "narrate"
+
+
 def build_game_graph():
-    """构建并缓存 KP 主图（v0.3：含战斗与 SAN 节点）。"""
+    """构建并缓存 KP 主图（v0.5：调查 / 战斗玩家骰 / SAN 均须点击掷骰）。"""
     global _game_graph
     if _game_graph is None:
         graph = StateGraph(GameState)
         graph.add_node("router", _router)
         graph.add_node("combat", _combat_turn)
+        graph.add_node("await_roll", _await_roll)
         graph.add_node("roll", _roll)
         graph.add_node("narrate", _narrate)
         graph.add_node("resolve", _resolve)
@@ -821,11 +1216,31 @@ def build_game_graph():
         graph.add_conditional_edges(
             "router",
             lambda s: s.get("route") or "narrate",
-            {"combat": "combat", "roll": "roll", "narrate": "narrate"},
+            {
+                "combat": "combat",
+                "await_roll": "await_roll",
+                "roll": "roll",
+                "narrate": "narrate",
+            },
         )
-        graph.add_edge("combat", "narrate")
-        graph.add_edge("roll", "narrate")
+        graph.add_conditional_edges(
+            "roll",
+            _after_roll,
+            {"combat": "combat", "resolve": "resolve", "narrate": "narrate"},
+        )
+        graph.add_conditional_edges(
+            "combat",
+            _after_combat,
+            {"await_roll": "await_roll", "narrate": "narrate"},
+        )
+        graph.add_edge("await_roll", END)
         graph.add_edge("narrate", "resolve")
         graph.add_edge("resolve", END)
         _game_graph = graph.compile()
     return _game_graph
+
+
+def reset_game_graph() -> None:
+    """测试用：丢掉缓存的编译图。"""
+    global _game_graph
+    _game_graph = None

@@ -55,6 +55,10 @@ class TurnRequest(BaseModel):
     history: list[dict[str, str]] = Field(default_factory=list)
 
 
+class RollRequest(BaseModel):
+    session_id: str
+
+
 @router.get("/health")
 def health() -> dict:
     """框架自检：LLM / MySQL / Chroma 三个依赖的可用性。"""
@@ -229,9 +233,15 @@ def _prepare_turn(db: Session, req: TurnRequest) -> dict[str, Any]:
     }
 
 
-def _graph_input(ctx: dict[str, Any], action: str) -> dict[str, Any]:
+def _graph_input(
+    ctx: dict[str, Any],
+    action: str,
+    *,
+    commit_roll: bool = False,
+) -> dict[str, Any]:
     """组织 LangGraph 输入（含战斗/状态等持久化字段）。"""
     state_blob = ctx["state"] or {}
+    pending = (state_blob.get("pending_roll") or {}) if commit_roll else None
     return {
         "session_id": ctx["sid"],
         "history": ctx["history"],
@@ -242,13 +252,30 @@ def _graph_input(ctx: dict[str, Any], action: str) -> dict[str, Any]:
         "status": state_blob.get("status") or {},
         "daily_san_loss": int(state_blob.get("daily_san_loss") or 0),
         "sys_notes": ctx.get("notes") or [],
+        "pending_roll": pending,
+        "commit_roll": commit_roll,
     }
 
 
-def _persist_turn(db: Session, ctx: dict[str, Any], state: dict[str, Any]) -> dict[str, Any]:
+def _awaiting_player_roll(state: dict[str, Any]) -> bool:
+    """本轮停在「请玩家掷骰」，尚未完成该次检定之后的叙事/战斗轮。"""
+    if state.get("phase") == "await_roll":
+        return True
+    pending = state.get("pending_roll") or {}
+    return bool(pending.get("kind") or pending.get("skill") or pending.get("action") or pending.get("spec"))
+
+
+def _persist_turn(
+    db: Session,
+    ctx: dict[str, Any],
+    state: dict[str, Any],
+    *,
+    awaiting: bool = False,
+) -> dict[str, Any]:
     """图跑完后：战斗/状态回库、角色数值回写、事件消息落库；返回给前端的更新包。"""
     combat = state.get("combat") or {}
     status = state.get("status") or {}
+    pending = state.get("pending_roll") if awaiting else None
     crud.update_state(
         db,
         ctx["sid"],
@@ -256,6 +283,7 @@ def _persist_turn(db: Session, ctx: dict[str, Any], state: dict[str, Any]) -> di
             "combat": combat,
             "status": status,
             "daily_san_loss": int(state.get("daily_san_loss") or 0),
+            "pending_roll": pending,
         },
     )
 
@@ -275,8 +303,8 @@ def _persist_turn(db: Session, ctx: dict[str, Any], state: dict[str, Any]) -> di
                 db, ctx["character_id"], hp=vitals["hp"], san=vitals["san"], mp=vitals["mp"]
             )
 
-    combat_event = state.get("combat_event")
-    san_event = state.get("san_event")
+    combat_event = None if awaiting else state.get("combat_event")
+    san_event = None if awaiting else state.get("san_event")
     if combat_event:
         crud.add_message(db, ctx["sid"], "combat", "", combat_event)
     if san_event:
@@ -288,6 +316,40 @@ def _persist_turn(db: Session, ctx: dict[str, Any], state: dict[str, Any]) -> di
         "san_event": san_event,
         "vitals": vitals,
         "status": status,
+        "pending_roll": pending,
+        "awaiting_roll": awaiting,
+    }
+
+
+def _pending_conflict(ctx: dict[str, Any]) -> dict[str, Any] | None:
+    """已有未完成检定时，禁止再开新行动。"""
+    pending = (ctx.get("state") or {}).get("pending_roll") or {}
+    if pending.get("kind") or pending.get("skill") or pending.get("action") or pending.get("spec"):
+        return pending
+    return None
+
+
+def _turn_payload(
+    sid: str,
+    state: dict[str, Any],
+    updates: dict[str, Any],
+    *,
+    roll: dict[str, Any] | None,
+    kp_reply: str,
+    awaiting: bool,
+) -> dict[str, Any]:
+    return {
+        "session_id": sid,
+        "kp_reply": kp_reply,
+        "needs_roll": bool(state.get("needs_roll") or awaiting or roll),
+        "awaiting_roll": awaiting,
+        "pending_roll": updates.get("pending_roll") if awaiting else None,
+        "roll": roll,
+        "combat": updates.get("combat"),
+        "combat_event": updates.get("combat_event"),
+        "san_event": updates.get("san_event"),
+        "vitals": updates.get("vitals"),
+        "status": updates.get("status"),
     }
 
 
@@ -298,15 +360,26 @@ def _sse(event: str, data: dict[str, Any]) -> str:
 
 @router.post("/game/turn")
 async def game_turn(req: TurnRequest, db: Session = Depends(get_db)) -> dict:
-    """跑一轮（非流式）：玩家行动 → LangGraph → KP 回复，全程落库。"""
+    """跑一轮（非流式）：玩家行动 → LangGraph → KP 回复，全程落库。
+
+    若本轮需要技能检定，会在出目前暂停：返回 `awaiting_roll=true` 与 `pending_roll`，
+    等玩家调用 `/game/roll` 后再由规则引擎出目并叙事。
+    """
     ctx = _prepare_turn(db, req)
     sid = ctx["sid"]
+    blocked = _pending_conflict(ctx)
+    if blocked:
+        raise HTTPException(
+            status_code=409,
+            detail=f"请先完成「{blocked.get('skill') or '技能'}」检定掷骰",
+        )
     action = (req.action or "").strip()
     if action:
         crud.add_message(db, sid, "player", action)
 
     state = await build_game_graph().ainvoke(_graph_input(ctx, action))
-    updates = _persist_turn(db, ctx, state)
+    awaiting = _awaiting_player_roll(state)
+    updates = _persist_turn(db, ctx, state, awaiting=awaiting)
 
     roll = state.get("roll")
     if roll:
@@ -316,42 +389,90 @@ async def game_turn(req: TurnRequest, db: Session = Depends(get_db)) -> dict:
         crud.add_message(db, sid, "kp", kp_reply)
     crud.touch_session(db, sid)
 
-    return {
-        "session_id": sid,
-        "kp_reply": kp_reply,
-        "needs_roll": state.get("needs_roll", False),
-        "roll": roll,
-        **updates,
-    }
+    return _turn_payload(sid, state, updates, roll=roll, kp_reply=kp_reply, awaiting=awaiting)
+
+
+@router.post("/game/roll")
+async def game_roll(req: RollRequest, db: Session = Depends(get_db)) -> dict:
+    """玩家点击掷骰：规则引擎出目 → KP 依据结果叙事。"""
+    ctx = _prepare_turn(db, TurnRequest(session_id=req.session_id, action=""))
+    sid = ctx["sid"]
+    pending = _pending_conflict(ctx)
+    if not pending:
+        raise HTTPException(status_code=409, detail="当前没有待进行的检定")
+
+    state = await build_game_graph().ainvoke(
+        _graph_input(ctx, pending.get("action") or "", commit_roll=True)
+    )
+    awaiting = _awaiting_player_roll(state)
+    updates = _persist_turn(db, ctx, state, awaiting=awaiting)
+    roll = state.get("roll")
+    if roll:
+        crud.add_message(db, sid, "roll", "", roll)
+    kp_reply = state.get("kp_reply", "")
+    if kp_reply:
+        crud.add_message(db, sid, "kp", kp_reply)
+    crud.touch_session(db, sid)
+    return _turn_payload(sid, state, updates, roll=roll, kp_reply=kp_reply, awaiting=awaiting)
 
 
 @router.post("/game/turn/stream")
 async def game_turn_stream(req: TurnRequest, db: Session = Depends(get_db)):
-    """跑一轮（SSE 流式）：逐字推送 KP 旁白，检定结果单独作为事件下发。
+    """跑一轮（SSE 流式）：逐字推送 KP 旁白；需要检定时先 `pending_roll`，不出目。
 
     事件：
-    - `start` {session_id}            回合开始
-    - `roll`  {roll}                  检定结果（本次需要检定时）
+    - `start` {session_id}
+    - `pending_roll` {pending_roll}   请玩家掷骰（尚无出目）
+    - `roll`  {roll}                  检定结果（玩家点击掷骰后）
+    - `combat` / `san` / `vitals` / `status`
     - `delta` {text}                  KP 文本增量
-    - `done`  {session_id, kp_reply}  回合结束（消息已落库）
-    - `error` {message}               出错
+    - `done`  {session_id, kp_reply, awaiting_roll?}
+    - `error` {message}
     """
     ctx = _prepare_turn(db, req)
+    blocked = _pending_conflict(ctx)
+    if blocked:
+        raise HTTPException(
+            status_code=409,
+            detail=f"请先完成「{blocked.get('skill') or '技能'}」检定掷骰",
+        )
     sid = ctx["sid"]
     action = (req.action or "").strip()
     if action:
         crud.add_message(db, sid, "player", action)
+    return _sse_response(db, ctx, _graph_input(ctx, action))
+
+
+@router.post("/game/roll/stream")
+async def game_roll_stream(req: RollRequest, db: Session = Depends(get_db)):
+    """玩家点击掷骰（SSE）：出目事件 + KP 依据结果逐字叙事。"""
+    ctx = _prepare_turn(db, TurnRequest(session_id=req.session_id, action=""))
+    pending = _pending_conflict(ctx)
+    if not pending:
+        raise HTTPException(status_code=409, detail="当前没有待进行的检定")
+    return _sse_response(
+        db,
+        ctx,
+        _graph_input(ctx, pending.get("action") or "", commit_roll=True),
+    )
+
+
+def _sse_response(
+    db: Session,
+    ctx: dict[str, Any],
+    graph_input: dict[str, Any],
+) -> StreamingResponse:
+    sid = ctx["sid"]
 
     async def event_gen() -> AsyncIterator[str]:
         yield _sse("start", {"session_id": sid})
-
         collected: list[str] = []
         roll: dict[str, Any] | None = None
         snapshot: dict[str, Any] = {}
         try:
             graph = build_game_graph()
             async for mode, data in graph.astream(
-                _graph_input(ctx, action),
+                graph_input,
                 stream_mode=["updates", "messages"],
             ):
                 if mode == "messages":
@@ -360,7 +481,7 @@ async def game_turn_stream(req: TurnRequest, db: Session = Depends(get_db)):
                     if isinstance(text, str) and text:
                         collected.append(text)
                         yield _sse("delta", {"text": text})
-                else:  # updates：节点级状态更新
+                else:
                     for node, payload in (data or {}).items():
                         if not isinstance(payload, dict):
                             continue
@@ -369,10 +490,11 @@ async def game_turn_stream(req: TurnRequest, db: Session = Depends(get_db)):
                         if node == "roll" and node_roll:
                             roll = node_roll
                             yield _sse("roll", {"roll": node_roll})
+                        if payload.get("pending_roll") and node in ("await_roll", "combat", "resolve"):
+                            yield _sse("pending_roll", {"pending_roll": payload["pending_roll"]})
                         node_combat = payload.get("combat_event")
                         if node == "combat" and node_combat:
                             yield _sse("combat", {"combat": node_combat})
-                            # 战斗结算后立刻推数值，避免侧栏等到整轮结束才刷新
                             ch = payload.get("character") or {}
                             if ch:
                                 yield _sse(
@@ -390,26 +512,33 @@ async def game_turn_stream(req: TurnRequest, db: Session = Depends(get_db)):
                                 )
                             if payload.get("status") is not None:
                                 yield _sse("status", {"status": payload["status"]})
-        except Exception as exc:  # 流中异常也走标准事件，前端可提示
+        except Exception as exc:
             yield _sse("error", {"message": f"{type(exc).__name__}: {exc}"})
             return
 
-        # 流式增量里可能夹带系统标记（[[SAN:..]] 等），入库与下发前统一剥掉
         reply = parse_markers("".join(collected))[0].strip()
-        updates = _persist_turn(db, ctx, snapshot)
+        if not reply:
+            reply = parse_markers(str(snapshot.get("kp_reply") or ""))[0].strip()
+        awaiting = _awaiting_player_roll(snapshot)
+        updates = _persist_turn(db, ctx, snapshot, awaiting=awaiting)
         if roll:
             crud.add_message(db, sid, "roll", "", roll)
         if reply:
             crud.add_message(db, sid, "kp", reply)
         crud.touch_session(db, sid)
 
+        if awaiting and snapshot.get("pending_roll"):
+            yield _sse("pending_roll", {"pending_roll": snapshot["pending_roll"]})
         if updates.get("san_event"):
             yield _sse("san", {"san": updates["san_event"]})
         if updates.get("vitals"):
             yield _sse("vitals", {"vitals": updates["vitals"]})
         if updates.get("status") is not None:
             yield _sse("status", {"status": updates["status"]})
-        yield _sse("done", {"session_id": sid, "kp_reply": reply})
+        done: dict[str, Any] = {"session_id": sid, "kp_reply": reply, "awaiting_roll": awaiting}
+        if awaiting:
+            done["pending_roll"] = snapshot.get("pending_roll")
+        yield _sse("done", done)
 
     return StreamingResponse(
         event_gen(),
@@ -417,6 +546,6 @@ async def game_turn_stream(req: TurnRequest, db: Session = Depends(get_db)):
         headers={
             "Cache-Control": "no-cache",
             "Connection": "keep-alive",
-            "X-Accel-Buffering": "no",  # 关闭反向代理缓冲，保证逐字到达
+            "X-Accel-Buffering": "no",
         },
     )

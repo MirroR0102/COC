@@ -1,11 +1,13 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { Link, useParams } from 'react-router-dom'
 import {
+  gameRollStream,
   gameTurnStream,
   getSession,
   type CharacterData,
   type CombatEvent,
   type GameStatus,
+  type PendingRoll,
   type RollResult,
   type SanEvent,
   type Vitals,
@@ -18,6 +20,7 @@ type Message =
   | { id: number; role: 'kp'; content: string }
   | { id: number; role: 'player'; content: string }
   | { id: number; role: 'roll'; roll: RollResult }
+  | { id: number; role: 'pending_roll'; pending: PendingRoll }
   | { id: number; role: 'san'; san: SanEvent }
   | { id: number; role: 'combat'; combat: CombatEvent }
 
@@ -31,6 +34,14 @@ const stripMarkers = (text: string) =>
     .trim()
 
 const PLAYER_STATUS: Record<string, string> = { dead: '已倒下', dying: '濒死', unconscious: '昏迷' }
+
+function checkTitle(skill: string, kind?: string) {
+  if (kind === 'san') return '理智检定'
+  if (kind === 'dodge') return '闪避检定'
+  if (kind === 'flee') return '脱离检定'
+  if (kind === 'first_aid') return '急救检定'
+  return `${skill}检定`
+}
 
 /** COC7 八项属性的固定展示顺序（MySQL 的 JSON 列不保证键顺序）。 */
 const ATTR_ORDER = ['力量', '体质', '体型', '敏捷', '外貌', '智力', '意志', '教育']
@@ -197,6 +208,7 @@ export default function Game() {
   const [busy, setBusy] = useState(false)
   const [loading, setLoading] = useState(true)
   const [error, setError] = useState('')
+  const [pendingRoll, setPendingRoll] = useState<PendingRoll | null>(null)
   // 本地新增消息的临时 id：用时间戳保证大于库里的自增 id，避免 key 冲突
   const nextId = useRef(Date.now())
   const scrollRef = useRef<HTMLDivElement>(null)
@@ -209,16 +221,22 @@ export default function Game() {
     getSession(sessionId)
       .then((detail) => {
         if (!alive) return
-        setMessages(
-          detail.messages.map((m): Message => {
-            if (m.role === 'roll' && m.roll) return { id: m.id, role: 'roll', roll: m.roll as RollResult }
-            if (m.role === 'san' && m.roll) return { id: m.id, role: 'san', san: m.roll as SanEvent }
-            if (m.role === 'combat' && m.roll)
-              return { id: m.id, role: 'combat', combat: m.roll as CombatEvent }
-            if (m.role === 'player') return { id: m.id, role: 'player', content: m.content }
-            return { id: m.id, role: 'kp', content: m.content }
-          }),
-        )
+        const pending = detail.game_status?.pending_roll
+        const loaded: Message[] = detail.messages.map((m): Message => {
+          if (m.role === 'roll' && m.roll) return { id: m.id, role: 'roll', roll: m.roll as RollResult }
+          if (m.role === 'san' && m.roll) return { id: m.id, role: 'san', san: m.roll as SanEvent }
+          if (m.role === 'combat' && m.roll)
+            return { id: m.id, role: 'combat', combat: m.roll as CombatEvent }
+          if (m.role === 'player') return { id: m.id, role: 'player', content: m.content }
+          return { id: m.id, role: 'kp', content: m.content }
+        })
+        if (pending?.skill) {
+          setPendingRoll(pending)
+          loaded.push({ id: nextId.current++, role: 'pending_roll', pending })
+        } else {
+          setPendingRoll(null)
+        }
+        setMessages(loaded)
         if (detail.character) setCharacter(detail.character)
         if (detail.game_status?.status) setGameStatus(detail.game_status.status)
         setMeta({ title: detail.title, chapter: detail.chapter })
@@ -238,21 +256,31 @@ export default function Game() {
     scrollRef.current?.scrollTo({ top: scrollRef.current.scrollHeight, behavior: 'smooth' })
   }, [messages, busy])
 
+  const applyVitals = useCallback((v: Vitals) => {
+    setCharacter((c) => ({
+      ...c,
+      hp: v.hp,
+      hp_max: v.hp_max ?? c.hp_max,
+      san: v.san,
+      san_max: v.san_max ?? c.san_max,
+      mp: v.mp,
+      mp_max: v.mp_max ?? c.mp_max,
+    }))
+  }, [])
+
   const send = useCallback(async () => {
     const text = input.trim()
-    if (!text || busy || !sessionId) return
+    if (!text || busy || !sessionId || pendingRoll) return
     setInput('')
     setBusy(true)
 
-    // 先插入玩家行动 + 一条空的 KP 气泡，随后由流式增量填充
     const kpId = nextId.current++
     setMessages((m) => [
-      ...m,
+      ...m.filter((x) => x.role !== 'pending_roll'),
       { id: nextId.current++, role: 'player', content: text },
       { id: kpId, role: 'kp', content: '' },
     ])
 
-    // 检定/战斗/理智卡片都要插在 KP 气泡之前
     const insertBeforeKp = (list: Message[], card: Message): Message[] => {
       const idx = list.findIndex((x) => x.id === kpId)
       return idx < 0 ? [...list, card] : [...list.slice(0, idx), card, ...list.slice(idx)]
@@ -260,31 +288,48 @@ export default function Game() {
 
     try {
       await gameTurnStream(text, sessionId, {
+        onPendingRoll: (pending) => {
+          setPendingRoll(pending)
+          setMessages((m) => {
+            if (m.some((x) => x.role === 'pending_roll')) {
+              return m.map((x) => (x.role === 'pending_roll' ? { ...x, pending } : x))
+            }
+            return [...m, { id: nextId.current++, role: 'pending_roll', pending }]
+          })
+        },
         onRoll: (roll) =>
           setMessages((m) => insertBeforeKp(m, { id: nextId.current++, role: 'roll', roll })),
         onCombat: (combat) =>
           setMessages((m) => insertBeforeKp(m, { id: nextId.current++, role: 'combat', combat })),
         onSan: (san) =>
           setMessages((m) => insertBeforeKp(m, { id: nextId.current++, role: 'san', san })),
-        onVitals: (v: Vitals) =>
-          setCharacter((c) => ({
-            ...c,
-            hp: v.hp,
-            hp_max: v.hp_max ?? c.hp_max,
-            san: v.san,
-            san_max: v.san_max ?? c.san_max,
-            mp: v.mp,
-            mp_max: v.mp_max ?? c.mp_max,
-          })),
+        onVitals: applyVitals,
         onStatus: (status) => setGameStatus(status),
-        onDone: (payload) =>
+        onDone: (payload) => {
+          if (payload.awaiting_roll && payload.pending_roll) {
+            setPendingRoll(payload.pending_roll)
+            setMessages((m) => {
+              const withKp = m.map((x) =>
+                x.id === kpId && x.role === 'kp' && payload.kp_reply
+                  ? { ...x, content: payload.kp_reply }
+                  : x,
+              )
+              if (withKp.some((x) => x.role === 'pending_roll')) return withKp
+              return [
+                ...withKp,
+                { id: nextId.current++, role: 'pending_roll', pending: payload.pending_roll as PendingRoll },
+              ]
+            })
+            return
+          }
           setMessages((m) =>
             m.map((x) =>
               x.id === kpId && x.role === 'kp' && payload.kp_reply
                 ? { ...x, content: payload.kp_reply }
                 : x,
             ),
-          ),
+          )
+        },
         onDelta: (piece) =>
           setMessages((m) =>
             m.map((x) =>
@@ -314,9 +359,101 @@ export default function Game() {
     } finally {
       setBusy(false)
     }
-  }, [input, busy, sessionId])
+  }, [input, busy, sessionId, pendingRoll, applyVitals])
+
+  const confirmRoll = useCallback(async () => {
+    if (!sessionId || busy || !pendingRoll) return
+    setBusy(true)
+
+    const kpId = nextId.current++
+    setMessages((m) => [...m, { id: kpId, role: 'kp', content: '' }])
+
+    const insertBeforeKp = (list: Message[], card: Message): Message[] => {
+      const idx = list.findIndex((x) => x.id === kpId)
+      return idx < 0 ? [...list, card] : [...list.slice(0, idx), card, ...list.slice(idx)]
+    }
+
+    try {
+      await gameRollStream(sessionId, {
+        onPendingRoll: (pending) => {
+          setPendingRoll(pending)
+          setMessages((m) => {
+            const rest = m.filter((x) => x.role !== 'pending_roll')
+            return [...rest, { id: nextId.current++, role: 'pending_roll', pending }]
+          })
+        },
+        onRoll: (roll) => {
+          setMessages((m) => {
+            const withoutPending = m.filter((x) => x.role !== 'pending_roll')
+            return insertBeforeKp(withoutPending, { id: nextId.current++, role: 'roll', roll })
+          })
+        },
+        onCombat: (combat) =>
+          setMessages((m) => insertBeforeKp(m, { id: nextId.current++, role: 'combat', combat })),
+        onSan: (san) =>
+          setMessages((m) => insertBeforeKp(m, { id: nextId.current++, role: 'san', san })),
+        onVitals: applyVitals,
+        onStatus: (status) => setGameStatus(status),
+        onDone: (payload) => {
+          if (payload.awaiting_roll && payload.pending_roll) {
+            setPendingRoll(payload.pending_roll)
+            setMessages((m) => {
+              const withKp = m.map((x) =>
+                x.id === kpId && x.role === 'kp'
+                  ? payload.kp_reply
+                    ? { ...x, content: payload.kp_reply }
+                    : x
+                  : x,
+              )
+              const cleaned = payload.kp_reply
+                ? withKp
+                : withKp.filter((x) => !(x.id === kpId && x.role === 'kp' && !x.content))
+              if (cleaned.some((x) => x.role === 'pending_roll')) return cleaned
+              return [
+                ...cleaned,
+                { id: nextId.current++, role: 'pending_roll', pending: payload.pending_roll as PendingRoll },
+              ]
+            })
+            return
+          }
+          setPendingRoll(null)
+          setMessages((m) => {
+            const mapped = m
+              .filter((x) => x.role !== 'pending_roll')
+              .map((x) =>
+                x.id === kpId && x.role === 'kp' && payload.kp_reply
+                  ? { ...x, content: payload.kp_reply }
+                  : x,
+              )
+            if (payload.kp_reply) return mapped
+            return mapped.filter((x) => !(x.id === kpId && x.role === 'kp' && !x.content))
+          })
+        },
+        onDelta: (piece) =>
+          setMessages((m) =>
+            m.map((x) =>
+              x.id === kpId && x.role === 'kp' ? { ...x, content: x.content + piece } : x,
+            ),
+          ),
+        onError: (msg) =>
+          setMessages((m) =>
+            m.map((x) => (x.id === kpId && x.role === 'kp' ? { ...x, content: `（${msg}）` } : x)),
+          ),
+      })
+    } catch (e) {
+      const msg = (e as Error).message
+      setMessages((m) =>
+        m.map((x) =>
+          x.id === kpId && x.role === 'kp' ? { ...x, content: `（掷骰未能送达：${msg}）` } : x,
+        ),
+      )
+    } finally {
+      setBusy(false)
+    }
+  }, [sessionId, busy, pendingRoll, applyVitals])
 
   const onKeyDown = (e: React.KeyboardEvent<HTMLTextAreaElement>) => {
+    if (pendingRoll) return
     if (e.key === 'Enter' && !e.shiftKey && !e.nativeEvent.isComposing) {
       e.preventDefault()
       void send()
@@ -357,13 +494,39 @@ export default function Game() {
                       <Dice value={m.roll.roll} />
                       <div>
                         <div className="roll-head">
-                          <span className="roll-title">{m.roll.skill_name}检定</span>
+                          <span className="roll-title">{checkTitle(m.roll.skill_name, m.roll.kind)}</span>
                           <span className={`roll-degree ${m.roll.success ? 'win' : 'lose'}`}>
                             {m.roll.degree}
                           </span>
                         </div>
                         <div className="roll-nums">
                           出目 <b>{m.roll.roll}</b> ／ 目标 <b>{m.roll.target}</b>
+                        </div>
+                      </div>
+                    </div>
+                  </div>
+                )
+              }
+              if (m.role === 'pending_roll') {
+                return (
+                  <div key={m.id} className="msg msg-roll rise">
+                    <div className="roll-card pending">
+                      <Dice pending />
+                      <div>
+                        <div className="roll-head">
+                          <span className="roll-title">{checkTitle(m.pending.skill, m.pending.kind)}</span>
+                        </div>
+                        <div className="roll-nums">
+                          目标 <b>{m.pending.target}</b> ／ 骰子尚未落下
+                        </div>
+                        <div className="roll-actions">
+                          <button
+                            className="btn btn-primary"
+                            onClick={() => void confirmRoll()}
+                            disabled={busy}
+                          >
+                            {busy ? '掷骰中…' : '掷骰 1D100'}
+                          </button>
                         </div>
                       </div>
                     </div>
@@ -397,21 +560,34 @@ export default function Game() {
               value={input}
               onChange={(e) => setInput(e.target.value)}
               onKeyDown={onKeyDown}
+              disabled={Boolean(pendingRoll) || busy}
               placeholder={
-                gameStatus?.insanity && (gameStatus.insanity.remaining ?? 0) > 0
-                  ? '你正处于临时疯狂……只能做出本能反应（逃跑 / 攻击 / 嘶吼）'
-                  : gameStatus?.dying
-                    ? '你濒死了……尝试急救，或听天由命'
-                    : '描述你的行动……（试试：侦查房门、聆听走廊的动静、开枪）'
+                pendingRoll
+                  ? `请先进行「${pendingRoll.skill}」检定（目标 ${pendingRoll.target}）`
+                  : gameStatus?.insanity && (gameStatus.insanity.remaining ?? 0) > 0
+                    ? '你正处于临时疯狂……只能做出本能反应（逃跑 / 攻击 / 嘶吼）'
+                    : gameStatus?.dying
+                      ? '你濒死了……尝试急救，或听天由命'
+                      : '描述你的行动……（试试：侦查房门、聆听走廊的动静、开枪）'
               }
             />
-            <button
-              className="btn btn-primary"
-              onClick={() => void send()}
-              disabled={busy || !input.trim()}
-            >
-              行动
-            </button>
+            {pendingRoll ? (
+              <button
+                className="btn btn-primary"
+                onClick={() => void confirmRoll()}
+                disabled={busy}
+              >
+                {busy ? '掷骰中…' : '掷骰'}
+              </button>
+            ) : (
+              <button
+                className="btn btn-primary"
+                onClick={() => void send()}
+                disabled={busy || !input.trim()}
+              >
+                行动
+              </button>
+            )}
           </footer>
         </main>
 

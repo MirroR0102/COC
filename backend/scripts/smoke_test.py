@@ -44,8 +44,16 @@ def main() -> None:
         timeout=180,
     ).json()
     print("TURN session_id:", turn.get("session_id"))
-    print("ROLL:", json.dumps(turn.get("roll"), ensure_ascii=False))
-    print("KP:", (turn.get("kp_reply") or "")[:120])
+    print("AWAITING:", turn.get("awaiting_roll"), json.dumps(turn.get("pending_roll"), ensure_ascii=False))
+    print("KP (call for roll):", (turn.get("kp_reply") or "")[:120])
+
+    rolled = httpx.post(
+        f"{BASE}/api/game/roll",
+        json={"session_id": sid},
+        timeout=180,
+    ).json()
+    print("ROLL:", json.dumps(rolled.get("roll"), ensure_ascii=False))
+    print("KP:", (rolled.get("kp_reply") or "")[:120])
 
     detail = httpx.get(f"{BASE}/api/sessions/{sid}", timeout=30).json()
     msgs = detail["messages"]

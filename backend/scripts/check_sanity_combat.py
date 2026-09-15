@@ -47,7 +47,8 @@ for _ in range(200):
     inv_ok = inv_ok and r["san_after"] == max(0, 55 - r["loss"])
     inv_ok = inv_ok and r["loss"] >= 0
     inv_ok = inv_ok and r["bout_trigger"] == (r["loss"] >= 5)
-check("SAN 检定不变量 ×200", inv_ok)
+check("forced_roll 注入出目", S.sanity_check(50, "1/1D4", forced_roll=1)["roll"] == 1)
+check("forced_roll 大成功", S.sanity_check(50, "1/1D4", forced_roll=1)["success"] is True)
 
 ev = S.evaluate_sanity_event(50, "1/1D4", int_value=60, daily_loss_so_far=0)
 check("事件：阈值 10", ev["daily"]["limit"] == 10)

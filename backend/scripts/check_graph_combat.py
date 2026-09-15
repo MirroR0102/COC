@@ -14,9 +14,34 @@ try:
 except Exception:
     pass
 
-from app.graph.game import _combat_turn, _parse_mob, _resolve, _router, parse_markers  # noqa: E402
+from app.graph.game import (  # noqa: E402
+    COMBAT_ROLL_KINDS,
+    _combat_turn,
+    _parse_mob,
+    _pending_from_state,
+    _resolve,
+    _roll,
+    _router,
+    parse_markers,
+)
 
 FAILED: list[str] = []
+
+
+def play_combat(state: dict) -> dict:
+    """模拟玩家连点掷骰，直到本轮战斗出 combat_event。"""
+    out = dict(state)
+    pending = _pending_from_state(out)
+    if pending.get("kind") in COMBAT_ROLL_KINDS:
+        out = _roll({**out, "pending_roll": pending, "commit_roll": True})
+        out = _combat_turn(out)
+        guard = 0
+        while out.get("pending_roll") and guard < 12:
+            guard += 1
+            out = _roll({**out, "commit_roll": True, "pending_roll": out["pending_roll"]})
+            out = _combat_turn(out)
+        return out
+    return _combat_turn(out)
 
 
 def check(name: str, cond: bool, detail: str = "") -> None:
@@ -52,13 +77,36 @@ check("MOB 缺省值", _parse_mob("深潜者|hp=13")["dodge"] == 25)
 
 # ── 路由 ──
 r1 = _router({"action": "我开枪射击", "combat": {"active": True, "enemies": [mob]}, "status": {}})
-check("战斗中攻击 → combat 路由", r1["route"] == "combat")
+check("战斗中攻击 → await_roll 路由", r1["route"] == "await_roll")
 r2 = _router({"action": "我搜索房间", "combat": {}, "status": {}})
-check("普通技能 → roll 路由", r2["route"] == "roll")
+check("普通技能 → await_roll 路由", r2["route"] == "await_roll")
 r3 = _router({"action": "我凝视那团黑暗", "combat": {}, "status": {}})
 check("无技能行动 → narrate 路由", r3["route"] == "narrate")
-r4 = _router({"action": "我包扎伤口", "combat": {}, "status": {"dying": True}})
-check("濒死 → combat 路由（维持检定）", r4["route"] == "combat")
+r4 = _router({"action": "我试图按住伤口", "combat": {}, "status": {"dying": True}})
+check("濒死维持 → combat 路由", r4["route"] == "combat")
+r4b = _router({"action": "我包扎伤口", "combat": {}, "status": {"dying": True}})
+check("濒死急救 → await_roll 路由", r4b["route"] == "await_roll")
+
+pending = _pending_from_state({"action": "我搜索房间", "character": CHARACTER})
+check("pending 技能为侦查", pending["skill"] == "侦查")
+check("pending 不含出目", "roll" not in pending)
+check("pending 目标取角色卡或基础值", pending["target"] == 25)
+
+rolled = _roll({"action": "我搜索房间", "character": CHARACTER, "pending_roll": pending})
+check("确认掷骰才有出目", 1 <= int((rolled.get("roll") or {}).get("roll") or 0) <= 100)
+check("确认后清空 pending", rolled.get("pending_roll") is None)
+
+r_commit = _router({
+    "commit_roll": True,
+    "pending_roll": {"skill": "侦查", "action": "我搜索房间", "target": 25},
+    "combat": {},
+    "status": {"insanity": {"remaining": 2, "total": 3, "symptom": "狂笑"}},
+})
+check("确认掷骰 → roll 路由", r_commit["route"] == "roll")
+check(
+    "确认掷骰不扣疯狂轮数",
+    (r_commit.get("status") or {}).get("insanity", {}).get("remaining") == 2,
+)
 
 # ── 战斗轮：攻击 + 敌人反击（不变量 ×200）──
 random.seed(5)
@@ -71,7 +119,7 @@ for i in range(200):
         "combat": {"active": True, "round": 1, "enemies": [copy.deepcopy(mob)]},
         "status": {},
     }
-    out = _combat_turn(state)
+    out = play_combat(state)
     ev = out["combat_event"]
     ok = (
         ev["player_attack"] is not None
@@ -100,7 +148,7 @@ for _ in range(60):
         "combat": {"active": True, "round": 3, "enemies": [copy.deepcopy(enemy_dead)]},
         "status": {},
     }
-    out = _combat_turn(state)
+    out = play_combat(state)
     ev = out["combat_event"]
     if all(e["status"] != "alive" for e in ev["enemies"]):
         sweep_ok = out["combat"]["active"] is False and out["combat"]["status"] == "cleared"
@@ -118,7 +166,7 @@ for _ in range(60):
         "combat": {"active": True, "round": 1, "enemies": [copy.deepcopy(mob)]},
         "status": {},
     }
-    out = _combat_turn(state)
+    out = play_combat(state)
     if out["combat"].get("status") == "escaped":
         flee_ran = out["combat"]["active"] is False
         break
@@ -136,7 +184,7 @@ for _ in range(80):
         "combat": {},
         "status": {"dying": True},
     }
-    out = _combat_turn(state)
+    out = play_combat(state)
     log_text = "；".join(out["combat_event"]["log"])
     dying_ok = dying_ok and "濒死维持" in log_text
     if out["status"].get("dead"):
@@ -161,7 +209,7 @@ for _ in range(80):
         },
         "status": {"dying": True},
     }
-    out = _combat_turn(state)
+    out = play_combat(state)
     ev = out["combat_event"]
     if "急救" in "；".join(ev["log"]) and not out["status"].get("dying") and not out["status"].get("dead"):
         stabilize_ok = (
@@ -195,7 +243,7 @@ check(
     and (r_end.get("status") or {}).get("insanity_just_ended") is True,
 )
 
-# ── 标记结算：SAN ──
+# ── 标记结算：SAN 须等玩家掷骰 ──
 random.seed(21)
 state = {
     "character": copy.deepcopy(CHARACTER),
@@ -204,11 +252,16 @@ state = {
     "daily_san_loss": 0,
     "markers": [{"kind": "SAN", "args": "1/1D4"}],
 }
-out = _resolve(state)
+paused = _resolve(state)
+check("SAN 标记先暂停", (paused.get("pending_roll") or {}).get("kind") == "san")
+check("暂停时尚未结算 SAN", paused.get("san_event") is None)
+rolled = _roll({**paused, "commit_roll": True, "pending_roll": paused["pending_roll"]})
+out = _resolve(rolled)
 san_ev = out.get("san_event")
 check("SAN 事件生成", isinstance(san_ev, dict) and san_ev.get("san_after", 99) <= 55)
 check("SAN 数值回写", out["character"]["san"] == san_ev["san_after"])
 check("日损失累计更新", out["daily_san_loss"] == san_ev["daily"]["after"])
+check("SAN 使用玩家出目", san_ev.get("roll") == (rolled.get("roll") or {}).get("roll"))
 
 # ── 标记结算：MOB / COMBAT:END ──
 out2 = _resolve({

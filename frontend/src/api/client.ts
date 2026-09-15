@@ -5,6 +5,7 @@ export interface RollResult {
   success: boolean
   skill: number
   skill_name: string
+  kind?: string
 }
 
 /** 理智事件（SAN 检定 + 疯狂判定），对应后端 sanity.evaluate_sanity_event 的结果。 */
@@ -62,10 +63,23 @@ export interface Vitals {
   mp_max: number | null
 }
 
+/** 等待玩家点击掷骰（尚无出目）。 */
+export interface PendingRoll {
+  skill: string
+  target: number
+  action: string
+  kind?: string
+  weapon?: string
+  foe?: string
+  spec?: string
+}
+
 export interface TurnResult {
   session_id: string
   kp_reply: string
   needs_roll: boolean
+  awaiting_roll?: boolean
+  pending_roll?: PendingRoll | null
   roll: RollResult | null
   combat_event?: CombatEvent | null
   san_event?: SanEvent | null
@@ -141,6 +155,7 @@ export interface SessionDetail extends SessionSummary {
     combat?: Record<string, unknown>
     status?: GameStatus
     daily_san_loss?: number
+    pending_roll?: PendingRoll | null
   }
 }
 
@@ -225,13 +240,19 @@ export function gameTurn(action: string, sessionId?: string): Promise<TurnResult
 /** SSE 流式回合的事件回调。 */
 export interface TurnStreamHandlers {
   onStart?: (sessionId: string) => void
+  onPendingRoll?: (pending: PendingRoll) => void
   onRoll?: (roll: RollResult) => void
   onCombat?: (event: CombatEvent) => void
   onSan?: (event: SanEvent) => void
   onVitals?: (vitals: Vitals) => void
   onStatus?: (status: GameStatus) => void
   onDelta?: (text: string) => void
-  onDone?: (payload: { session_id: string; kp_reply: string }) => void
+  onDone?: (payload: {
+    session_id: string
+    kp_reply: string
+    awaiting_roll?: boolean
+    pending_roll?: PendingRoll | null
+  }) => void
   onError?: (message: string) => void
 }
 
@@ -240,6 +261,8 @@ interface StreamPayload {
   kp_reply?: string
   text?: string
   roll?: RollResult
+  pending_roll?: PendingRoll
+  awaiting_roll?: boolean
   combat?: CombatEvent
   san?: SanEvent
   vitals?: Vitals
@@ -247,25 +270,17 @@ interface StreamPayload {
   message?: string
 }
 
-/**
- * 跑一轮（SSE 流式）：KP 旁白逐字回调。
- * 用 fetch + ReadableStream 手写解析——EventSource 不支持 POST。
- */
-export async function gameTurnStream(
-  action: string,
-  sessionId: string | undefined,
-  handlers: TurnStreamHandlers,
-): Promise<void> {
-  const res = await fetch(`${BASE}/game/turn/stream`, {
+async function consumeSse(path: string, body: unknown, handlers: TurnStreamHandlers): Promise<void> {
+  const res = await fetch(`${BASE}${path}`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ session_id: sessionId, action }),
+    body: JSON.stringify(body),
   })
   if (!res.ok || !res.body) {
     let detail = `HTTP ${res.status}`
     try {
-      const body = (await res.json()) as { detail?: string }
-      if (body?.detail) detail = body.detail
+      const parsed = (await res.json()) as { detail?: string }
+      if (parsed?.detail) detail = parsed.detail
     } catch {
       /* ignore */
     }
@@ -282,6 +297,9 @@ export async function gameTurnStream(
     switch (event) {
       case 'start':
         if (payload.session_id) handlers.onStart?.(payload.session_id)
+        break
+      case 'pending_roll':
+        if (payload.pending_roll) handlers.onPendingRoll?.(payload.pending_roll)
         break
       case 'roll':
         if (payload.roll) handlers.onRoll?.(payload.roll)
@@ -305,6 +323,8 @@ export async function gameTurnStream(
         handlers.onDone?.({
           session_id: payload.session_id ?? '',
           kp_reply: payload.kp_reply ?? '',
+          awaiting_roll: payload.awaiting_roll,
+          pending_roll: payload.pending_roll,
         })
         break
       case 'error':
@@ -322,7 +342,6 @@ export async function gameTurnStream(
     if (done) break
     buffer += decoder.decode(value, { stream: true })
 
-    // SSE 以空行分隔事件块
     const blocks = buffer.split('\n\n')
     buffer = blocks.pop() ?? ''
     for (const block of blocks) {
@@ -335,6 +354,23 @@ export async function gameTurnStream(
       if (data) dispatch(event, data)
     }
   }
+}
+
+/**
+ * 跑一轮（SSE 流式）：KP 旁白逐字回调。
+ * 用 fetch + ReadableStream 手写解析——EventSource 不支持 POST。
+ */
+export function gameTurnStream(
+  action: string,
+  sessionId: string | undefined,
+  handlers: TurnStreamHandlers,
+): Promise<void> {
+  return consumeSse('/game/turn/stream', { session_id: sessionId, action }, handlers)
+}
+
+/** 玩家点击掷骰（SSE）：出目 + KP 依据结果叙事。 */
+export function gameRollStream(sessionId: string, handlers: TurnStreamHandlers): Promise<void> {
+  return consumeSse('/game/roll/stream', { session_id: sessionId }, handlers)
 }
 
 // ═══════════ 角色创建 ═══════════

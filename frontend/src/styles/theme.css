@@ -331,6 +331,9 @@ body {
 .roll-degree.lose { color: #d07a7a; border: 1px solid rgba(164, 60, 60, 0.5); background: rgba(164, 60, 60, 0.12); }
 .roll-nums { color: var(--muted); font-size: 13px; margin-top: 4px; }
 .roll-nums b { color: var(--gold-soft); font-family: var(--serif); font-size: 15px; }
+.roll-card.pending { border-style: solid; border-color: var(--gold-deep); }
+.roll-actions { margin-top: 10px; }
+.roll-actions .btn { height: 42px; min-width: 140px; letter-spacing: 0.18em; }
 
 /* ── 理智 / 战斗卡片 ── */
 .msg-san, .msg-combat { align-self: center; max-width: 92%; width: min(580px, 92%); }
@@ -393,6 +396,12 @@ body {
   display: flex; align-items: center; justify-content: center;
 }
 .die-value { font-family: var(--serif); font-size: 24px; color: var(--gold-soft); }
+.die.pending {
+  border-style: dashed;
+  background: linear-gradient(145deg, rgba(201, 162, 39, 0.08), rgba(201, 162, 39, 0.02));
+  box-shadow: none;
+}
+.die.pending .die-value { color: var(--muted); font-size: 26px; }
 
 /* ── 角色卡 ── */
 .game-side { min-height: 0; overflow-y: auto; }

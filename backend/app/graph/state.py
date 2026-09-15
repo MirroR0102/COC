@@ -11,10 +11,12 @@ class GameState(TypedDict, total=False):
     action: str                               # 玩家本轮行动
     needs_roll: bool                          # 路由节点判定结果
     roll: dict[str, Any] | None               # 规则引擎产出的检定结果
+    pending_roll: dict[str, Any] | None       # 等待玩家点击掷骰 {skill, target, action}
+    commit_roll: bool                         # 玩家已确认掷骰，走 roll → narrate
     kp_reply: str                             # KP 本轮旁白
-    phase: str                                # narrate | roll | combat | end
+    phase: str                                # narrate | roll | combat | await_roll | end
     # ── 战斗 / 理智 / 状态（v0.3 新增）──
-    route: str                                # combat | roll | narrate
+    route: str                                # combat | roll | await_roll | narrate
     combat: dict[str, Any] | None             # 战斗状态 {active, round, enemies[], status}
     combat_event: dict[str, Any] | None       # 本轮战斗结算结果（前端战斗卡）
     combat_brief: str                         # 给 KP 的战斗简报（敌我状态）
