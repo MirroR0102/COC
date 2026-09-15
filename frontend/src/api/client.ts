@@ -19,7 +19,7 @@ export interface SanEvent {
   san_before: number
   san_after: number
   bout_trigger: boolean
-  bout?: { roll: number; target: number; success: boolean; rounds: number }
+  bout?: { roll: number; target: number; success: boolean; rounds: number; symptom?: string }
   daily?: { limit: number; before: number; after: number; indefinite: boolean }
   logs: string[]
 }
@@ -31,7 +31,24 @@ export interface CombatEvent {
   enemy_attacks: Record<string, unknown>[]
   enemies: { name: string; hp: number | null; hp_max: number | null; status: string }[]
   player: { hp: number | null; hp_max: number | null; status: string }
+  initiative?: { name: string; initiative: number; is_player: boolean }[]
   log: string[]
+}
+
+/** 持久化游戏状态（战斗 / 临时疯狂等）。 */
+export interface GameStatus {
+  dying?: boolean
+  dead?: boolean
+  unconscious?: boolean
+  escaped?: boolean
+  indefinite_insanity?: boolean
+  insanity?: {
+    kind?: string
+    remaining?: number
+    total?: number
+    symptom?: string
+  } | null
+  insanity_just_ended?: boolean
 }
 
 /** 回合更新后的数值快照（用于右侧角色卡即时刷新）。 */
@@ -52,6 +69,7 @@ export interface TurnResult {
   combat_event?: CombatEvent | null
   san_event?: SanEvent | null
   vitals?: Vitals | null
+  status?: GameStatus | null
 }
 
 export interface HealthInfo {
@@ -61,6 +79,7 @@ export interface HealthInfo {
   llm_ready: boolean
   mysql_ready: boolean
   chroma_ready: boolean
+  rulebook_ready?: boolean
 }
 
 export interface CharacterData {
@@ -117,6 +136,11 @@ export interface SessionSummary {
 
 export interface SessionDetail extends SessionSummary {
   messages: ChatMessage[]
+  game_status?: {
+    combat?: Record<string, unknown>
+    status?: GameStatus
+    daily_san_loss?: number
+  }
 }
 
 const BASE = '/api'
@@ -168,12 +192,13 @@ export const listScenarios = () => request<{ items: ScenarioBrief[] }>('/scenari
 /** 剧本详情（后端只返回玩家可见内容，KP 专属资料不会下发）。 */
 export const getScenario = (id: string) => request<Scenario>(`/scenarios/${id}`)
 
-/** 新建一局（含角色卡）。 */
+/** 新建一局。优先传 character_id（从建卡库克隆局内副本）；否则可传整张角色卡。 */
 export const createSession = (payload: {
   title: string
   scenario?: string
   chapter?: string
   scenario_id?: string
+  character_id?: number
   character?: CharacterData
 }) =>
   request<{ session: SessionSummary }>('/sessions', {
@@ -203,6 +228,7 @@ export interface TurnStreamHandlers {
   onCombat?: (event: CombatEvent) => void
   onSan?: (event: SanEvent) => void
   onVitals?: (vitals: Vitals) => void
+  onStatus?: (status: GameStatus) => void
   onDelta?: (text: string) => void
   onDone?: (payload: { session_id: string; kp_reply: string }) => void
   onError?: (message: string) => void
@@ -216,6 +242,7 @@ interface StreamPayload {
   combat?: CombatEvent
   san?: SanEvent
   vitals?: Vitals
+  status?: GameStatus
   message?: string
 }
 
@@ -257,6 +284,9 @@ export async function gameTurnStream(
         break
       case 'vitals':
         if (payload.vitals) handlers.onVitals?.(payload.vitals)
+        break
+      case 'status':
+        if (payload.status) handlers.onStatus?.(payload.status)
         break
       case 'delta':
         if (payload.text) handlers.onDelta?.(payload.text)

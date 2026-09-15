@@ -192,6 +192,23 @@ def initiative(dex: int, gun_ready: bool = False) -> int:
     return int(dex) + (50 if gun_ready else 0)
 
 
+def initiative_order(actors: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """按先攻值降序排列；同值时玩家优先，再比名字。
+
+    每个 actor 需含：name, dex, gun_ready?(bool), is_player?(bool)
+    返回带 initiative 字段的新列表。
+    """
+    enriched = []
+    for a in actors:
+        score = initiative(int(a.get("dex") or 50), bool(a.get("gun_ready")))
+        enriched.append({**a, "initiative": score})
+    enriched.sort(
+        key=lambda x: (x["initiative"], 1 if x.get("is_player") else 0, str(x.get("name") or "")),
+        reverse=True,
+    )
+    return enriched
+
+
 def con_check(con_value: int, difficulty: str = "regular") -> dict[str, Any]:
     """体质检定（重伤昏迷 / 濒死维持用）。difficulty: regular | hard。"""
     target = int(con_value)

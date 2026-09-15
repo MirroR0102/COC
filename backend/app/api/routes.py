@@ -16,6 +16,7 @@ from app.db import crud
 from app.db.session import get_db, ping_mysql
 from app.graph.game import build_game_graph, parse_markers
 from app.llm.providers import llm_available
+from app.rules import rulebook
 from app.vectorstore.store import get_client
 
 router = APIRouter()
@@ -24,6 +25,7 @@ router = APIRouter()
 class CharacterPayload(BaseModel):
     """角色卡（缺省字段走后端默认值）。"""
 
+    id: int | None = None  # 若带 id，开局时按建卡库克隆（等价于 character_id）
     name: str = "无名调查员"
     occupation: str = ""
     age: int = 0
@@ -35,6 +37,7 @@ class CharacterPayload(BaseModel):
     san_max: int = 50
     mp: int = 10
     mp_max: int = 10
+    origin: str | None = None
 
 
 class CreateSessionRequest(BaseModel):
@@ -42,6 +45,7 @@ class CreateSessionRequest(BaseModel):
     scenario: str = ""
     chapter: str = ""
     scenario_id: str | None = None  # 选用预置剧本时传入
+    character_id: int | None = None  # 选用建卡库调查员时传入（会克隆局内副本）
     character: CharacterPayload | None = None
 
 
@@ -59,14 +63,23 @@ def health() -> dict:
         chroma_ok = True
     except Exception:
         chroma_ok = False
+    rb = rulebook.status()
     return {
         "status": "ok",
-        "version": "0.2.0",
+        "version": "0.3.0",
         "llm_provider": get_settings().llm_provider,
         "llm_ready": llm_available(),
         "mysql_ready": ping_mysql(),
         "chroma_ready": chroma_ok,
+        "rulebook_ready": bool(rb.get("ready")),
+        "rulebook": rb,
     }
+
+
+@router.get("/rulebook/status")
+def rulebook_status() -> dict:
+    """规则书知识库状态（导入官方 PDF/Markdown 后 chunk_count 会上升）。"""
+    return rulebook.status()
 
 
 # ═══════════ 剧本库 ═══════════
@@ -113,17 +126,30 @@ def create_session(req: CreateSessionRequest, db: Session = Depends(get_db)) -> 
         chapter = sc.era
         intro = sc.intro
 
-    character = req.character.model_dump() if req.character else None
-    gs = crud.create_session(
-        db,
-        user_id=user.id,
-        session_id=sid,
-        title=title,
-        scenario=scenario_name,
-        chapter=chapter,
-        character=character,
-        scenario_id=scenario_id,
-    )
+    character_id = req.character_id
+    character = req.character.model_dump(exclude_none=True) if req.character else None
+    # 兼容前端把整张卡（含 id）塞进 character 字段的旧写法
+    if character_id is None and character and character.get("id") is not None:
+        try:
+            character_id = int(character["id"])
+        except (TypeError, ValueError):
+            character_id = None
+        character = None
+
+    try:
+        gs = crud.create_session(
+            db,
+            user_id=user.id,
+            session_id=sid,
+            title=title,
+            scenario=scenario_name,
+            chapter=chapter,
+            character=character,
+            character_id=character_id,
+            scenario_id=scenario_id,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
     if intro:
         crud.add_message(db, sid, "kp", intro)  # 开场引子作为 KP 的第一段话
     return {"session": gs.to_dict()}
@@ -139,6 +165,7 @@ def get_session_detail(session_id: str, db: Session = Depends(get_db)) -> dict:
     data["messages"] = [
         m.to_dict() for m in crud.recent_messages(db, session_id, limit=500)
     ]
+    data["game_status"] = crud.get_state(db, session_id)
     return data
 
 
@@ -254,6 +281,7 @@ def _persist_turn(db: Session, ctx: dict[str, Any], state: dict[str, Any]) -> di
         "combat_event": combat_event,
         "san_event": san_event,
         "vitals": vitals,
+        "status": status,
     }
 
 
@@ -355,6 +383,8 @@ async def game_turn_stream(req: TurnRequest, db: Session = Depends(get_db)):
             yield _sse("san", {"san": updates["san_event"]})
         if updates.get("vitals"):
             yield _sse("vitals", {"vitals": updates["vitals"]})
+        if updates.get("status") is not None:
+            yield _sse("status", {"status": updates["status"]})
         yield _sse("done", {"session_id": sid, "kp_reply": reply})
 
     return StreamingResponse(

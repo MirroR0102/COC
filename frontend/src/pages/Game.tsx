@@ -5,6 +5,7 @@ import {
   getSession,
   type CharacterData,
   type CombatEvent,
+  type GameStatus,
   type RollResult,
   type SanEvent,
   type Vitals,
@@ -29,7 +30,15 @@ const PLAYER_STATUS: Record<string, string> = { dead: '已倒下', dying: '濒�
 /** COC7 八项属性的固定展示顺序（MySQL 的 JSON 列不保证键顺序）。 */
 const ATTR_ORDER = ['力量', '体质', '体型', '敏捷', '外貌', '智力', '意志', '教育']
 
-function CharacterCard({ character }: { character: CharacterData }) {
+function CharacterCard({
+  character,
+  gameStatus,
+}: {
+  character: CharacterData
+  gameStatus: GameStatus | null
+}) {
+  const insanity = gameStatus?.insanity
+  const insane = Boolean(insanity && (insanity.remaining ?? 0) > 0)
   return (
     <div className="panel char-card">
       <div className="char-head">
@@ -39,6 +48,19 @@ function CharacterCard({ character }: { character: CharacterData }) {
           <div className="char-occupation">{character.occupation || '调查员'}</div>
         </div>
       </div>
+
+      {insane && (
+        <div className="char-insanity">
+          <div className="char-insanity-title">
+            临时疯狂 · 剩余 {insanity?.remaining}/{insanity?.total} 轮
+          </div>
+          <p className="char-insanity-symptom">{insanity?.symptom}</p>
+        </div>
+      )}
+      {gameStatus?.indefinite_insanity && (
+        <div className="char-insanity indefinite">不定性疯狂（需治疗）</div>
+      )}
+      {gameStatus?.dying && <div className="char-insanity dying">濒死 · 需要急救</div>}
 
       <div className="char-stats">
         <StatBar label="HP 生命" cur={character.hp} max={character.hp_max} tone="hp" />
@@ -83,7 +105,10 @@ function SanCard({ event }: { event: SanEvent }) {
           <span className="san-title">理智检定 · {event.spec}</span>
           <span className={`san-loss${event.loss > 0 ? ' bad' : ''}`}>-{event.loss} SAN</span>
           {event.bout?.success && (
-            <span className="san-tag">临时疯狂 {event.bout.rounds} 轮</span>
+            <span className="san-tag">
+              临时疯狂 {event.bout.rounds} 轮
+              {event.bout.symptom ? ` · ${event.bout.symptom}` : ''}
+            </span>
           )}
           {event.daily?.indefinite && <span className="san-tag">不定性疯狂</span>}
         </div>
@@ -155,6 +180,7 @@ export default function Game() {
   const { sessionId } = useParams()
   const [messages, setMessages] = useState<Message[]>([])
   const [character, setCharacter] = useState<CharacterData>(DEFAULT_CHARACTER)
+  const [gameStatus, setGameStatus] = useState<GameStatus | null>(null)
   const [meta, setMeta] = useState({ title: '迷雾中的灯塔', chapter: '' })
   const [input, setInput] = useState('')
   const [busy, setBusy] = useState(false)
@@ -183,6 +209,7 @@ export default function Game() {
           }),
         )
         if (detail.character) setCharacter(detail.character)
+        if (detail.game_status?.status) setGameStatus(detail.game_status.status)
         setMeta({ title: detail.title, chapter: detail.chapter })
       })
       .catch((e: Error) => {
@@ -230,6 +257,7 @@ export default function Game() {
           setMessages((m) => insertBeforeKp(m, { id: nextId.current++, role: 'san', san })),
         onVitals: (v: Vitals) =>
           setCharacter((c) => ({ ...c, hp: v.hp, san: v.san, mp: v.mp })),
+        onStatus: (status) => setGameStatus(status),
         onDone: (payload) =>
           setMessages((m) =>
             m.map((x) =>
@@ -343,7 +371,13 @@ export default function Game() {
               value={input}
               onChange={(e) => setInput(e.target.value)}
               onKeyDown={onKeyDown}
-              placeholder="描述你的行动……（试试：侦查房门、聆听走廊的动静、开枪）"
+              placeholder={
+                gameStatus?.insanity && (gameStatus.insanity.remaining ?? 0) > 0
+                  ? '你正处于临时疯狂……只能做出本能反应（逃跑 / 攻击 / 嘶吼）'
+                  : gameStatus?.dying
+                    ? '你濒死了……尝试急救，或听天由命'
+                    : '描述你的行动……（试试：侦查房门、聆听走廊的动静、开枪）'
+              }
             />
             <button
               className="btn btn-primary"
@@ -356,7 +390,7 @@ export default function Game() {
         </main>
 
         <aside className="game-side">
-          <CharacterCard character={character} />
+          <CharacterCard character={character} gameStatus={gameStatus} />
         </aside>
       </div>
     </div>

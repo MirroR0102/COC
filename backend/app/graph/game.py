@@ -16,6 +16,7 @@ from langgraph.graph import END, StateGraph
 from app.kb import search_rules
 from app.llm.providers import get_llm, llm_available
 from app.rules import combat as COMBAT
+from app.rules import rulebook
 from app.rules import sanity as SANITY
 from app.rules.creation import derive as derive_attributes
 from app.rules.dice import skill_check
@@ -36,6 +37,7 @@ KP_SYSTEM_PROMPT = """你是克苏鲁跑团（CoC 第七版）的守秘人（KP�
 6. 检定/战斗/理智的结果会以「系统结算记录」形式提供给你（仅供叙事参考）。你的回复
    只写叙事正文，绝不输出「【战斗结算】」「【理智检定】」这类系统格式文本，
    也不得编造与记录不符的结果
+7. {rule_contract}
 
 系统标记（玩家不可见；仅在剧情确实需要时输出，放在回复最末尾、单独成行。
 标记之外不要写任何说明文字——尤其不要写「系统指令：」这类前缀，否则会泄露给玩家）：
@@ -44,6 +46,7 @@ KP_SYSTEM_PROMPT = """你是克苏鲁跑团（CoC 第七版）的守秘人（KP�
 - 战斗彻底结束（全灭/脱离/停战）时：[[COMBAT:END]]
 战斗中你会收到【战斗简报】（敌我血量与命中结果），你只负责描写画面与后果，绝不自行结算或编造数值。
 """
+
 
 # 动作关键词 → COC7 技能名（技能值从角色卡读取，缺失则回落基础值）
 ACTION_SKILLS: dict[str, str] = {
@@ -145,6 +148,9 @@ ATTACK_WORDS = (
     "搏斗", "打他", "打它", "开枪打", "射击他", "射击它",
 )
 FLEE_WORDS = ("逃跑", "逃走", "撤离", "撤退", "逃离", "拔腿", "溜走")
+STABILIZE_WORDS = ("急救", "包扎", "止血", "稳定伤情", "救治", "抢救")
+# 临时疯狂期间仍允许的「本能」行动关键词（其余行动会被系统改写为发作表现）
+INSANE_OK_WORDS = ATTACK_WORDS + FLEE_WORDS + ("躲", "闪", "喊", "哭", "笑", "跑")
 
 
 def parse_markers(text: str) -> tuple[str, list[dict[str, str]]]:
@@ -236,15 +242,64 @@ def _combat_brief(state: GameState) -> str:
     return "\n".join(lines)
 
 
+def _is_stabilize(action: str) -> bool:
+    return any(word in action for word in STABILIZE_WORDS)
+
+
+def _tick_insanity(status: dict, *, acted: bool) -> tuple[dict, str | None]:
+    """玩家每完成一次有效行动，临时疯狂剩余轮数 -1。返回 (status, 结束提示)。"""
+    note = None
+    insanity = dict(status.get("insanity") or {})
+    remaining = int(insanity.get("remaining") or 0)
+    if not acted or remaining <= 0:
+        return status, None
+    remaining -= 1
+    if remaining <= 0:
+        status.pop("insanity", None)
+        status["insanity_just_ended"] = True
+        note = "临时疯狂结束，神智逐渐回笼"
+    else:
+        insanity["remaining"] = remaining
+        status["insanity"] = insanity
+    return status, note
+
+
+def _insanity_blocks_action(action: str, status: dict) -> bool:
+    """临时疯狂中：非本能行动会被压制（改由 KP 按症状描写发作）。"""
+    insanity = status.get("insanity") or {}
+    if int(insanity.get("remaining") or 0) <= 0:
+        return False
+    if not action:
+        return False
+    return not any(w in action for w in INSANE_OK_WORDS)
+
+
 def _router(state: GameState) -> GameState:
     """路由节点：决定本轮走 战斗结算 / 技能检定 / 直接叙事。"""
     action = (state.get("action") or "").strip()
-    status = state.get("status") or {}
+    status = dict(state.get("status") or {})
+    status.pop("insanity_just_ended", None)
     combat = state.get("combat") or {}
+
+    # 临时疯狂：复杂调查类行动本轮不掷技能，改走叙事（按症状发作）
+    if _insanity_blocks_action(action, status):
+        return {
+            **state,
+            "status": status,
+            "route": "narrate",
+            "needs_roll": False,
+            "action_blocked_by_insanity": True,
+        }
+
     if status.get("dying") or (combat.get("active") and action):
-        return {**state, "route": "combat", "needs_roll": False}
+        return {**state, "status": status, "route": "combat", "needs_roll": False}
     needs_roll = bool(action) and _match_skill(action) is not None
-    return {**state, "route": "roll" if needs_roll else "narrate", "needs_roll": needs_roll}
+    return {
+        **state,
+        "status": status,
+        "route": "roll" if needs_roll else "narrate",
+        "needs_roll": needs_roll,
+    }
 
 
 def _roll(state: GameState) -> GameState:
@@ -260,7 +315,7 @@ def _roll(state: GameState) -> GameState:
 
 
 def _combat_turn(state: GameState) -> GameState:
-    """战斗节点：玩家攻击/逃离 → 敌人反击 → 濒死维持检定，全部由规则引擎结算。"""
+    """战斗节点：玩家攻击/逃离/急救 → 敌人按先攻反击 → 濒死维持，全部由规则引擎结算。"""
     character = dict(state.get("character") or {})
     attrs = character.get("attrs") or {}
     combat = dict(state.get("combat") or {})
@@ -275,17 +330,67 @@ def _combat_turn(state: GameState) -> GameState:
     combat.setdefault("round", 1)
     combat["enemies"] = enemies
 
-    # ── 濒死维持检定（每轮一次）──
+    gun_ready = _pick_weapon(action) in COMBAT.WEAPONS and not COMBAT.WEAPONS.get(
+        _pick_weapon(action), {}
+    ).get("melee", False)
+    # 先攻简报（玩家 + 存活敌人）
+    order = COMBAT.initiative_order(
+        [
+            {
+                "name": character.get("name") or "你",
+                "dex": int(attrs.get("敏捷") or 50),
+                "gun_ready": gun_ready,
+                "is_player": True,
+            },
+            *[
+                {
+                    "name": e.get("name") or "敌人",
+                    "dex": int(e.get("dex") or 50),
+                    "gun_ready": False,
+                    "is_player": False,
+                }
+                for e in enemies
+                if e.get("status") == "alive"
+            ],
+        ]
+    )
+    if order and combat.get("active"):
+        order_text = " → ".join(f"{a['name']}({a['initiative']})" for a in order)
+        logs.append(f"先攻顺序：{order_text}")
+
+    # ── 濒死：急救可稳定；否则每轮体质维持 ──
     if status.get("dying") and not status.get("dead"):
-        cc = COMBAT.con_check(int(attrs.get("体质") or 50))
-        if cc["success"]:
-            logs.append(f"濒死维持：体质检定 D100={cc['roll']} ≤ {cc['target']} —— 你还剩最后一口气")
+        if _is_stabilize(action):
+            aid = skill_check(_skill_value(state, "急救"))
+            if aid["success"]:
+                status["dying"] = False
+                character["hp"] = max(1, int(character.get("hp") or 0))
+                logs.append(
+                    f"急救：D100={aid['roll']} ≤ {aid['target']} —— 伤势稳定下来，脱离濒死"
+                )
+            else:
+                logs.append(
+                    f"急救：D100={aid['roll']} > {aid['target']} —— 止血失败，生命仍在流失"
+                )
+                cc = COMBAT.con_check(int(attrs.get("体质") or 50))
+                if cc["success"]:
+                    logs.append(f"濒死维持：体质检定 D100={cc['roll']} ≤ {cc['target']} —— 你还剩最后一口气")
+                else:
+                    status["dead"] = True
+                    character["hp"] = 0
+                    combat["active"] = False
+                    combat["status"] = "player_dead"
+                    logs.append(f"濒死维持：体质检定 D100={cc['roll']} > {cc['target']} —— 你倒下了")
         else:
-            status["dead"] = True
-            character["hp"] = 0
-            combat["active"] = False
-            combat["status"] = "player_dead"
-            logs.append(f"濒死维持：体质检定 D100={cc['roll']} > {cc['target']} —— 你倒下了")
+            cc = COMBAT.con_check(int(attrs.get("体质") or 50))
+            if cc["success"]:
+                logs.append(f"濒死维持：体质检定 D100={cc['roll']} ≤ {cc['target']} —— 你还剩最后一口气")
+            else:
+                status["dead"] = True
+                character["hp"] = 0
+                combat["active"] = False
+                combat["status"] = "player_dead"
+                logs.append(f"濒死维持：体质检定 D100={cc['roll']} > {cc['target']} —— 你倒下了")
 
     player_attack = None
     enemy_attacks: list[dict] = []
@@ -341,12 +446,18 @@ def _combat_turn(state: GameState) -> GameState:
                     player_attack = {"weapon": weapon_name, "band": band, "target": target["name"], "hit": False}
                     logs.append(f"你使用{weapon_name}的攻击落空了")
 
-        # ── 敌人反击（存活敌人各一次）──
+        # ── 敌人反击：按先攻（DEX）从高到低 ──
         if combat.get("active") and not status.get("dead"):
             player_dodge = _skill_value(state, "闪避")
-            for enemy in enemies:
-                if enemy.get("status") != "alive":
-                    continue
+            enemy_order = [
+                e for e in sorted(
+                    enemies,
+                    key=lambda x: COMBAT.initiative(int(x.get("dex") or 50), False),
+                    reverse=True,
+                )
+                if e.get("status") == "alive"
+            ]
+            for enemy in enemy_order:
                 adv_weapon = {"damage": enemy.get("dmg") or "1D3", "add_db": True}
                 er = COMBAT.resolve_melee(
                     int(enemy.get("fight") or 40),
@@ -387,11 +498,17 @@ def _combat_turn(state: GameState) -> GameState:
 
     combat["enemies"] = enemies
     combat["round"] = int(combat.get("round") or 1) + (1 if combat.get("active") else 0)
+    if order:
+        combat["initiative"] = [
+            {"name": a["name"], "initiative": a["initiative"], "is_player": bool(a.get("is_player"))}
+            for a in order
+        ]
 
     event = {
         "round": int(combat.get("round") or 1),
         "player_attack": player_attack,
         "enemy_attacks": enemy_attacks,
+        "initiative": combat.get("initiative") or [],
         "enemies": [
             {"name": e["name"], "hp": e.get("hp"), "hp_max": e.get("hp_max"), "status": e.get("status", "alive")}
             for e in enemies
@@ -419,14 +536,13 @@ def _combat_turn(state: GameState) -> GameState:
 def _resolve(state: GameState) -> GameState:
     """结算节点：执行 KP 输出的系统标记（SAN 检定 / 敌人登场 / 战斗结束）。"""
     markers = state.get("markers") or []
-    if not markers:
-        return state
-
     character = dict(state.get("character") or {})
     attrs = character.get("attrs") or {}
     combat = dict(state.get("combat") or {})
+    status = dict(state.get("status") or {})
     daily = int(state.get("daily_san_loss") or 0)
     san_event = None
+    bout_just_started = False
 
     for marker in markers:
         kind, args = marker.get("kind"), marker.get("args", "")
@@ -443,6 +559,17 @@ def _resolve(state: GameState) -> GameState:
             character["san"] = event["san_after"]
             daily = event["daily"]["after"]
             san_event = event
+            bout = event.get("bout") or {}
+            if bout.get("success") and int(bout.get("rounds") or 0) > 0:
+                status["insanity"] = {
+                    "kind": "temporary",
+                    "remaining": int(bout["rounds"]),
+                    "total": int(bout["rounds"]),
+                    "symptom": bout.get("symptom") or SANITY.pick_bout_symptom(),
+                }
+                bout_just_started = True
+            if event.get("daily", {}).get("indefinite"):
+                status["indefinite_insanity"] = True
         elif kind == "MOB":
             if not combat.get("active"):
                 combat = {"active": True, "round": 1, "enemies": [], "status": "fighting"}
@@ -452,14 +579,26 @@ def _resolve(state: GameState) -> GameState:
                 combat["active"] = False
                 combat["status"] = "ended"
 
-    return {
+    # 本轮有玩家行动则消耗一层临时疯狂（本回合刚触发的不扣，从下一轮开始）
+    action = (state.get("action") or "").strip()
+    tick_note = None
+    if action and not bout_just_started:
+        status, tick_note = _tick_insanity(status, acted=True)
+
+    out = {
         **state,
         "character": character,
         "combat": combat,
+        "status": status,
         "daily_san_loss": daily,
         "san_event": san_event,
         "phase": "end",
     }
+    if tick_note:
+        notes = list(state.get("sys_notes") or [])
+        notes.append(tick_note)
+        out["sys_notes"] = notes
+    return out
 
 
 async def _narrate(state: GameState) -> GameState:
@@ -490,10 +629,12 @@ async def _narrate(state: GameState) -> GameState:
     )
     context = "\n\n".join(f"- {d}" for d in hits) if hits else "（本局未绑定剧本，或剧本库为空）"
 
-    # 规则检索：仅在行动语句明显涉及规则/判定时注入，避免干扰叙事
+    # 规则书接入：有库则注入条文，无库则为空（数值仍以引擎为准）
+    phase_hint = "combat" if state.get("combat_event") else ("san" if state.get("san_event") else "skills")
     rule_ref = ""
     try:
-        if action:
+        rule_ref = rulebook.for_narration(action, phase=phase_hint)
+        if not rule_ref and action:
             hits_r = [h for h in search_rules(action, top_k=2) if h["score"] >= 8]
             if hits_r:
                 rule_ref = "\n".join(f"- {h['text'][:300]}" for h in hits_r)
@@ -511,8 +652,29 @@ async def _narrate(state: GameState) -> GameState:
     else:
         char_brief = "（未提供角色卡）"
 
+    status = state.get("status") or {}
+    insanity = status.get("insanity") or {}
+    insanity_note = ""
+    if int(insanity.get("remaining") or 0) > 0:
+        insanity_note = (
+            f"【临时疯狂中】剩余 {insanity.get('remaining')} / {insanity.get('total')} 轮；"
+            f"发作表现：{insanity.get('symptom') or '神智错乱'}。"
+            "叙事必须体现这种失控；若本轮行动被压制，描写他无法完成原打算的调查，只能按症状发作。"
+        )
+    elif status.get("insanity_just_ended"):
+        insanity_note = "【临时疯狂刚结束】神智回笼，可简短描写余悸。"
+    if status.get("indefinite_insanity"):
+        insanity_note += " 【不定性疯狂】尚未接受治疗，言行可带持续创伤痕迹。"
+
+    blocked = bool(state.get("action_blocked_by_insanity"))
+
     messages = [
-        SystemMessage(content=KP_SYSTEM_PROMPT.format(roll_info=roll_info)),
+        SystemMessage(
+            content=KP_SYSTEM_PROMPT.format(
+                roll_info=roll_info,
+                rule_contract=rulebook.prompt_contract(),
+            )
+        ),
         SystemMessage(content=f"调查员：{char_brief}"),
         SystemMessage(content=f"剧本背景资料：\n{context}"),
         *(
@@ -529,6 +691,7 @@ async def _narrate(state: GameState) -> GameState:
             if state.get("san_event")
             else []
         ),
+        *([SystemMessage(content=insanity_note)] if insanity_note else []),
         *(
             [
                 SystemMessage(
@@ -546,8 +709,8 @@ async def _narrate(state: GameState) -> GameState:
             [
                 SystemMessage(
                     content=(
-                        "规则参考（仅当需要向玩家解释规则或判定依据时参考；"
-                        f"旁白风格与数值一律以系统指令为准）：\n{rule_ref}"
+                        "规则参考（必须遵守；旁白风格与数值一律以系统结算为准）：\n"
+                        f"{rule_ref}"
                     )
                 )
             ]
@@ -562,7 +725,17 @@ async def _narrate(state: GameState) -> GameState:
         ],
     ]
     if action:
-        messages.append(HumanMessage(content=f"玩家行动：{action}"))
+        if blocked:
+            messages.append(
+                HumanMessage(
+                    content=(
+                        f"玩家本想：{action}——但正处于临时疯狂，无法完成该行动。"
+                        "请按发作表现描写他本轮的失控行为。"
+                    )
+                )
+            )
+        else:
+            messages.append(HumanMessage(content=f"玩家行动：{action}"))
 
     try:
         if not llm_available():

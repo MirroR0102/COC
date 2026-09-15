@@ -23,3 +23,4 @@ class GameState(TypedDict, total=False):
     san_event: dict[str, Any] | None          # 本轮理智事件结果
     markers: list[dict[str, Any]]             # KP 输出里的系统标记（[[SAN:..]] 等）
     sys_notes: list[str]                      # 历史系统结算注记（检定/战斗/理智，供 KP 参考）
+    action_blocked_by_insanity: bool          # 临时疯狂压制了本轮复杂行动

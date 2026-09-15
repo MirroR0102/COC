@@ -62,8 +62,12 @@ def _finalize(data: dict[str, Any]) -> tuple[dict[str, Any], dict[str, list[str]
 @router.get("")
 @router.get("/")
 def list_characters(db: Session = Depends(get_db)) -> dict:
-    """我的调查员列表。"""
+    """我的调查员列表（自动清理旧局内副本标记）。"""
     user = crud.ensure_demo_user(db)
+    try:
+        crud.reconcile_character_origins(db, user.id)
+    except Exception:
+        pass
     return {"items": [c.to_dict() for c in crud.list_characters(db, user.id)]}
 
 

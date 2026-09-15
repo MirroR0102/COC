@@ -16,6 +16,7 @@ from langchain_core.messages import AIMessage, HumanMessage, SystemMessage, Tool
 from app.kb import search_rules
 from app.llm.providers import get_llm, llm_available
 from app.rules import creation as C
+from app.rules import rulebook
 
 # ── 随机姓名池（纯本地生成，不消耗模型）──
 SURNAMES = ["林", "沈", "陆", "苏", "程", "顾", "谢", "江", "温", "裴", "宋", "许"]
@@ -129,6 +130,12 @@ def _slim_draft(draft: dict[str, Any] | None) -> dict[str, Any]:
 
 def _system_prompt(draft: dict[str, Any] | None) -> str:
     draft_json = json.dumps(_slim_draft(draft), ensure_ascii=False) if draft else "（尚未创建）"
+    rules_snip = rulebook.for_creation()
+    rules_block = (
+        f"\n规则书摘录（必须遵守；无内容时以引擎口径为准）：\n{rules_snip}\n"
+        if rules_snip
+        else "\n（规则书知识库尚未导入完整官方条文；数值一律以规则引擎为准。）\n"
+    )
     return f"""你是《克苏鲁的呼唤 7e》跑团网站的「调查员创建助手」，帮助玩家完成角色卡。
 
 你的职责：
@@ -139,9 +146,10 @@ def _system_prompt(draft: dict[str, Any] | None) -> str:
 
 铁律：
 - 你**绝不**凭空给出属性数值、技能点或骰子结果——所有数字由规则引擎生成；
+- {rulebook.prompt_contract()}
 - 回答使用简体中文，冷静、友好、专业，一般 2–4 句，不要长篇大论；
 - 生成成功后，用两三句话介绍这份初稿，并提示哪些地方可以调整（属性/技能/背景/头像）。
-
+{rules_block}
 当前角色草稿（可能为空）：
 {draft_json}"""
 
@@ -234,12 +242,17 @@ async def creation_chat(
     # ① 规则查询：检索 → 交还模型组织回答
     if name == "lookup_rules":
         question = str(args.get("question") or "").strip()
-        hits = search_rules(question, top_k=4)
-        context = (
-            "\n\n".join(f"【{h['section']}】\n{h['text']}" for h in hits)
-            if hits
-            else "（规则库中没有检索到相关内容，请基于常识谨慎回答并注明不确定）"
+        # 优先走规则书接入层（官方 PDF 导入后自动命中更全）
+        context = rulebook.for_creation(question) or rulebook.format_hits(
+            rulebook.lookup(question, top_k=4, min_score=2.0)
         )
+        if not context:
+            hits = search_rules(question, top_k=4)
+            context = (
+                "\n\n".join(f"【{h['section']}】\n{h['text']}" for h in hits)
+                if hits
+                else "（规则库中没有检索到相关内容，请基于常识谨慎回答并注明不确定）"
+            )
         try:
             followup = await llm.ainvoke(
                 [*base, first, ToolMessage(content=context, tool_call_id=call_id)]

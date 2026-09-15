@@ -19,6 +19,24 @@ from app.rules.dice import roll_expr, skill_check
 
 BOUT_THRESHOLD = 5  # 单次 SAN 损失触发临时疯狂的阈值
 
+# COC7 临时疯狂发作表现（简化表；官方 PDF 到位后可换成完整 1D10 表）
+BOUT_SYMPTOMS: list[str] = [
+    "歇斯底里地大笑或哭泣，无法正常交谈",
+    "狂奔逃窜，不顾周围环境与危险",
+    "瘫坐在地，目光呆滞，对外界几乎无反应",
+    "语无伦次地喃喃自语，反复念叨刚才所见",
+    "攻击最近的活物或物件（敌我不分）",
+    "失去短期记忆，不记得刚才发生了什么",
+    "产生强烈幻觉，把普通事物看成恐怖存在",
+    "身体僵直发抖，说不出完整的句子",
+]
+
+
+def pick_bout_symptom() -> str:
+    """随机抽一条临时疯狂表现。"""
+    return random.choice(BOUT_SYMPTOMS)
+
+
 
 def split_loss_spec(spec: str) -> tuple[str, str]:
     """拆分「成功/失败」损失规格；只写一个表达式时两者相同。"""
@@ -98,9 +116,11 @@ def evaluate_sanity_event(
         bout = int_bout_check(int_value)
         result["bout"] = bout
         if bout["success"]:
+            symptom = pick_bout_symptom()
+            bout["symptom"] = symptom
             logs.append(
                 f"单次损失 ≥5，智力检定：D100={bout['roll']} ≤ {int_value} —— "
-                f"你理解了所见之物，陷入临时疯狂（{bout['rounds']} 轮）"
+                f"你理解了所见之物，陷入临时疯狂（{bout['rounds']} 轮）：{symptom}"
             )
         else:
             logs.append(

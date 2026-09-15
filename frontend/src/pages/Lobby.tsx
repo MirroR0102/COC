@@ -2,6 +2,7 @@ import { useEffect, useState } from 'react'
 import { useNavigate } from 'react-router-dom'
 import {
   createSession,
+  deleteSession,
   getScenario,
   health,
   listCharacters,
@@ -48,8 +49,14 @@ export default function Lobby() {
   const [openId, setOpenId] = useState<string | null>(null)
   const [detail, setDetail] = useState<Scenario | null>(null)
   const [starting, setStarting] = useState(false)
+  const [deletingId, setDeletingId] = useState<string | null>(null)
   const [characters, setCharacters] = useState<CharacterData[]>([])
   const [charId, setCharId] = useState<string>('')
+
+  const refreshSessions = () =>
+    listSessions()
+      .then((r) => setSessions(r.items))
+      .catch(() => setSessions([]))
 
   useEffect(() => {
     health()
@@ -59,15 +66,12 @@ export default function Lobby() {
       .then((r) => setScenarios(r.items))
       .catch((e: Error) => setError(`无法读取剧本库：${e.message}`))
       .finally(() => setLoading(false))
-    listSessions()
-      .then((r) => setSessions(r.items))
-      .catch(() => setSessions([]))
+    refreshSessions()
     listCharacters()
       .then((r) => setCharacters(r.items))
       .catch(() => setCharacters([]))
   }, [])
 
-  // 打开详情弹窗时按需拉取完整内容
   useEffect(() => {
     if (!openId) return
     setDetail(null)
@@ -89,6 +93,22 @@ export default function Lobby() {
     }
   }
 
+  const removeSession = async (id: string, title: string) => {
+    if (deletingId) return
+    const ok = window.confirm(`确定销毁档案「${title || '未命名'}」？此操作不可恢复。`)
+    if (!ok) return
+    setDeletingId(id)
+    setError('')
+    try {
+      await deleteSession(id)
+      setSessions((list) => list.filter((s) => s.id !== id))
+    } catch (e) {
+      setError(`删除失败：${(e as Error).message}`)
+    } finally {
+      setDeletingId(null)
+    }
+  }
+
   const selectedCharacter = characters.find((c) => String(c.id) === charId) ?? null
 
   const startWithScenario = (sc: Scenario) =>
@@ -97,11 +117,18 @@ export default function Lobby() {
       scenario: sc.title,
       chapter: sc.era,
       scenario_id: sc.id,
-      character: selectedCharacter ?? DEFAULT_CHARACTER,
+      ...(selectedCharacter?.id
+        ? { character_id: selectedCharacter.id }
+        : { character: DEFAULT_CHARACTER }),
     })
 
   const startFree = () =>
-    void create({ ...DEFAULT_CAMPAIGN, character: selectedCharacter ?? DEFAULT_CHARACTER })
+    void create({
+      ...DEFAULT_CAMPAIGN,
+      ...(selectedCharacter?.id
+        ? { character_id: selectedCharacter.id }
+        : { character: DEFAULT_CHARACTER }),
+    })
 
   return (
     <div className="lobby">
@@ -114,6 +141,7 @@ export default function Lobby() {
           <StatusDot ok={info?.llm_ready ?? null} label="大模型" />
           <StatusDot ok={info?.mysql_ready ?? null} label="档案库" />
           <StatusDot ok={info?.chroma_ready ?? null} label="记忆" />
+          <StatusDot ok={info?.rulebook_ready ?? null} label="规则书" />
         </div>
 
         {error && <p className="lobby-error">{error}</p>}
@@ -189,22 +217,36 @@ export default function Lobby() {
             <p className="lobby-hint">档案柜空空如也 —— 从上面挑一个剧本开始吧。</p>
           )}
           {sessions.map((s) => (
-            <button
-              key={s.id}
-              className="panel session-card"
-              onClick={() => navigate(`/game/${s.id}`)}
-            >
-              <div>
-                <div className="session-title">{s.title}</div>
-                <div className="session-progress">
-                  {s.character
-                    ? `${s.character.name} · ${s.character.occupation || '调查员'}`
-                    : '未指派调查员'}
-                  {s.chapter ? ` · ${s.chapter}` : ''}
+            <div key={s.id} className="panel session-card">
+              <button
+                type="button"
+                className="session-card-main"
+                onClick={() => navigate(`/game/${s.id}`)}
+              >
+                <div>
+                  <div className="session-title">{s.title}</div>
+                  <div className="session-progress">
+                    {s.character
+                      ? `${s.character.name} · ${s.character.occupation || '调查员'}`
+                      : '未指派调查员'}
+                    {s.chapter ? ` · ${s.chapter}` : ''}
+                  </div>
                 </div>
-              </div>
-              <span className="session-time">{formatTime(s.updated_at)}</span>
-            </button>
+                <span className="session-time">{formatTime(s.updated_at)}</span>
+              </button>
+              <button
+                type="button"
+                className="session-delete"
+                title="销毁档案"
+                disabled={deletingId === s.id}
+                onClick={(e) => {
+                  e.stopPropagation()
+                  void removeSession(s.id, s.title)
+                }}
+              >
+                {deletingId === s.id ? '…' : '销毁'}
+              </button>
+            </div>
           ))}
         </div>
 
