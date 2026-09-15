@@ -1,196 +1,228 @@
 # 旧日低语 · COC 跑团
 
-网页端克苏鲁跑团（Call of Cthulhu，第七版）应用：AI 扮演守秘人（KP）主持单人冒险，
-玩家在浏览器里创建调查员、选择剧本、行动检定、战斗与理智结算，推进剧情。
+网页端克苏鲁跑团（Call of Cthulhu 第七版）：AI 守秘人（KP）主持单人冒险；
+玩家在浏览器里建卡、选剧本、行动、检定、战斗与理智结算。
+
+仓库：https://github.com/MirroR0102/COC  
+本机默认：后端 `127.0.0.1:8000`，前端 `http://localhost:5173`，API 文档 `/docs`。
+
+---
+
+## 给后续智能体（先读这段）
+
+读完本节即可动手，不必先通读全仓。
+
+### 硬约束（违反即视为回归）
+
+1. **骰点与数值结算只走** `backend/app/rules/*`（dice / combat / sanity / creation），**禁止**让 LLM 编造出目或伤害。
+2. KP 叙事用 LangGraph：`router → (combat|roll) → narrate → resolve`（见 `app/graph/game.py`）。
+3. 系统标记由 KP 文本产出、引擎执行：`[[SAN:成功/失败]]` / `[[MOB:...]]` / `[[COMBAT:END]]`；入库与下发前必须剥离，玩家不可见。
+4. 开局用建卡库 `character_id` **克隆**局内副本（`origin=session`）；建卡库列表不含 session 副本。
+5. 显式 `session_id` 若存档已删 → **404**，禁止静默新建「复活」空档。
+6. 濒死轮只做维持/急救，**禁止**急救成功后自动重开战斗挨打。
+7. 临时疯狂轮数在 **router** 扣减（narrate 之前），复杂调查行动可被压制。
+8. 勿提交：`.env`、`backend/knowledge/private/`、`.venv`、密钥。
+
+### 改哪里
+
+| 目标 | 优先打开 |
+| --- | --- |
+| KP 流程 / 标记 / 战斗轮 / 疯狂 | `backend/app/graph/game.py`、`state.py` |
+| 检定 / 建卡公式 / 战斗 / SAN | `backend/app/rules/{dice,creation,combat,sanity}.py` |
+| 规则书注入（PDF 到位后自动生效） | `backend/app/rules/rulebook.py`、`knowledge/README.md` |
+| HTTP / SSE / 存档 | `backend/app/api/routes.py` |
+| 角色 CRUD / 建卡 API | `backend/app/api/{characters,creation}.py`、`db/crud.py` |
+| 创建智能体 | `backend/app/agents/creation.py` |
+| 大厅 / 跑团 UI / 建卡页 | `frontend/src/pages/{Lobby,Game,Create}.tsx` |
+| 前端 API 类型与 SSE | `frontend/src/api/client.ts` |
+
+### 建议工作流
+
+1. 改规则/图节点 → 跑对应 `scripts/check_*.py`（见下方「自检」）。
+2. 改 API/存档 → 必要时 `smoke_test.py`；注意删档 404、克隆隔离。
+3. 改前端 → `npm.cmd run dev`，大厅与 `/game/:id` 看 SSE 卡片与侧栏 vitals。
+4. 提交前：`git status`；推 GitHub 若 443 失败，走本机代理（常见 `127.0.0.1:7892`）。
+5. 用户未明确要求时：**不要**擅自 `git push` / 改 git config。
+
+### 当前待办（可接着做）
+
+- [ ] 战利品 / 搜身钩子
+- [ ] 不定性疯狂疗程与恢复玩法
+- [ ] 用户登录（现统一 demo 用户）
+- [ ] 官方规则书 PDF 导入后对照细校武器表 / 疯狂表（接入层已就绪）
+
+---
 
 ## 技术栈
 
 | 层 | 技术 |
 | --- | --- |
-| 后端编排 | FastAPI + **LangGraph**（`router → combat\|roll → narrate → resolve`） |
-| LLM | **在线 API**（OpenAI 兼容：DeepSeek/Kimi/通义等，默认 DeepSeek），可切 **本地 Ollama** |
-| 规则引擎 | 纯 Python：检定 / 建卡 / 战斗 / 理智 —— **骰点绝不交给 LLM** |
-| 规则书接入 | `app.rules.rulebook` + Chroma `rulebook`；官方 PDF 导入后自动约束建卡与 KP |
-| 向量库 | **Chroma**（剧本 / 规则书 / 世界观） |
-| 数据库 | **MySQL**（用户 / 角色卡 / 会话 / 消息 / 游戏状态） |
-| 前端 | React 18 + Vite + TypeScript + React Router，克苏鲁暗色主题 |
+| 编排 | FastAPI + LangGraph |
+| LLM | OpenAI 兼容 API（默认 DeepSeek）或 Ollama |
+| 规则 | 纯 Python COC7 引擎 + `rulebook` 条文检索 |
+| 存储 | MySQL（业务）+ Chroma（剧本/规则书向量） |
+| 前端 | React 18 + Vite + TS + React Router |
 
 ## 目录结构
 
 ```
 COC/
-├── backend/               # FastAPI + LangGraph
+├── README.md                 # 本文件（人类 + 智能体入口）
+├── backend/
 │   ├── app/
-│   │   ├── main.py        # 服务入口（CORS / 路由挂载）
-│   │   ├── config.py      # .env 驱动配置
-│   │   ├── api/           # routes / characters / creation
-│   │   ├── graph/         # LangGraph：state.py、game.py（KP 主图）
-│   │   ├── llm/           # Provider：openai 兼容 / ollama
-│   │   ├── rules/         # dice / creation / combat / sanity / rulebook
-│   │   ├── agents/        # 创建智能体
-│   │   ├── db/            # SQLAlchemy + PyMySQL
-│   │   └── vectorstore/   # Chroma 惰性访问
-│   ├── scenarios/         # 预置剧本 Markdown
-│   ├── knowledge/         # 规则知识库（private/ 放官方 PDF 摘录，勿提交）
-│   ├── scripts/           # 初始化 / 导入 / 自检 / 清理
-│   ├── .env               # 本地配置（已 gitignore）
+│   │   ├── main.py           # 挂载路由、静态 /uploads
+│   │   ├── config.py         # .env
+│   │   ├── api/              # routes / characters / creation
+│   │   ├── graph/            # KP 主图
+│   │   ├── rules/            # 引擎 + rulebook
+│   │   ├── agents/           # 建卡智能体
+│   │   ├── db/ · models/ · llm/ · vectorstore/ · services/
+│   ├── scenarios/            # 预置剧本 md
+│   ├── knowledge/            # 规则摘要；private/ 勿提交
+│   ├── scripts/              # init / import / check_*
+│   ├── .env                  # 本地密钥（gitignore）
 │   ├── requirements.txt
-│   └── run.py             # 127.0.0.1:8000
-└── frontend/              # React + Vite
-    ├── src/
-    │   ├── pages/         # Lobby / Create / Game
-    │   ├── components/    # Dice / StatBar / creation/*
-    │   ├── api/client.ts
-    │   └── styles/
-    └── vite.config.ts     # dev 代理 /api → 127.0.0.1:8000
+│   └── run.py                # uvicorn --reload :8000
+└── frontend/
+    ├── src/pages/            # Lobby · Create · Game
+    ├── src/components/       # Dice · StatBar · creation/*
+    ├── src/api/client.ts
+    └── vite.config.ts        # /api → :8000
 ```
 
-## 快速启动
+---
+
+## 环境启动（Windows / PowerShell）
 
 ### 后端
 
-首次安装依赖（国内建议阿里云镜像）：
-
 ```powershell
 cd backend
-D:\anaconda\python.exe -m venv .venv
-.venv\Scripts\python.exe -m pip install -r requirements.txt -i https://mirrors.aliyun.com/pypi/simple/
+# 若尚无 venv：
+# D:\anaconda\python.exe -m venv .venv
+# .venv\Scripts\python.exe -m pip install -r requirements.txt -i https://mirrors.aliyun.com/pypi/simple/
+
+.venv\Scripts\python.exe scripts\init_db.py    # 幂等建表
+.venv\Scripts\python.exe run.py                # http://127.0.0.1:8000
 ```
 
-配置 `.env`：
+`.env` 要点：
 
-- 在线 API：填 `OPENAI_API_KEY`（默认 DeepSeek：https://platform.deepseek.com/api_keys）
-- 本地模型：`LLM_PROVIDER=ollama`，无需 key
-- 自检：`.venv\Scripts\python.exe scripts\check_llm.py`
-
-初始化数据库（幂等）：
-
-```powershell
-.venv\Scripts\python.exe scripts\init_db.py
-```
-
-启动：
-
-```powershell
-.venv\Scripts\python.exe run.py
-```
-
-- 接口文档：http://127.0.0.1:8000/docs  
-- 健康检查：`GET /api/health`（大模型 / MySQL / Chroma / 规则书）
-
-可选冒烟：
-
-```powershell
-.venv\Scripts\python.exe scripts\smoke_test.py
-```
+- `OPENAI_API_KEY`（DeepSeek 等）；或 `LLM_PROVIDER=ollama`
+- MySQL 连接项与项目既有配置一致
+- 自检：`scripts\check_llm.py` / `GET /api/health`
 
 ### 前端
 
 ```powershell
 cd frontend
 npm.cmd install --registry=https://registry.npmmirror.com   # 首次
-npm.cmd run dev          # http://localhost:5173
+npm.cmd run dev    # http://localhost:5173
 ```
 
-> PowerShell 执行策略为 Restricted 时请用 `npm.cmd`，不要直接敲 `npm`。
+> 执行策略 Restricted 时必须用 `npm.cmd`，不要用 `npm`。
 
-## 主要接口
+---
+
+## 架构速览
+
+```
+玩家行动
+  → POST /api/game/turn/stream
+  → LangGraph：router（疯狂扣轮 / 路由）
+       ├─ combat（先攻、攻击、濒死急救；数值引擎）
+       ├─ roll  （技能检定引擎）
+       └─ narrate（LLM + 剧本 RAG + rulebook 条文）
+  → resolve（执行 [[SAN]]/[[MOB]]/[[COMBAT:END]]）
+  → 落库消息 + game_states；SSE：roll/combat/san/vitals/status/delta/done
+```
+
+**角色：** 建卡库（`origin≠session`）→ 开局克隆 session 副本 → 局内 HP/SAN 写副本；删档清副本。
+
+**KP 标记示例：**
+
+```text
+[[SAN:1/1D4]]
+[[MOB:邪教徒|hp=11|dodge=30|fight=45|dmg=1D4|db=0|armor=0|dex=50]]
+[[COMBAT:END]]
+```
+
+---
+
+## 主要 API
 
 | 方法 | 路径 | 说明 |
 | --- | --- | --- |
-| GET | `/api/health` | 依赖自检（含 `rulebook_ready`） |
-| GET | `/api/rulebook/status` | 规则书分块数 / 来源文件 |
-| GET | `/api/scenarios` | 预置剧本列表（无剧透） |
-| GET | `/api/scenarios/{id}` | 剧本详情（仅玩家可见） |
-| GET | `/api/sessions` | 存档列表 |
-| POST | `/api/sessions` | 新建存档（`character_id` 或 `character`） |
-| GET | `/api/sessions/{id}` | 详情 + 历史 + `game_status` |
-| DELETE | `/api/sessions/{id}` | 删除存档（顺带清局内角色副本） |
-| GET | `/api/characters` | 建卡库（不含局内副本，同名去重） |
-| POST/GET/PUT/DELETE | `/api/characters[/{id}]` | 调查员 CRUD |
-| GET | `/api/creation/meta` | 建卡元数据 |
-| POST | `/api/game/turn` | 跑一轮（同步） |
-| POST | `/api/game/turn/stream` | SSE：`start` / `roll` / `combat` / `san` / `vitals` / `status` / `delta` / `done` / `error` |
+| GET | `/api/health` | llm / mysql / chroma / rulebook |
+| GET | `/api/rulebook/status` | 规则书分块与来源 |
+| GET/POST/DELETE | `/api/sessions`… | 存档；POST 可带 `character_id` |
+| GET | `/api/sessions/{id}` | 含 messages + `game_status` |
+| CRUD | `/api/characters`… | 建卡库；占用中不可删 |
+| GET | `/api/creation/meta` 等 | 建卡元数据 / 派生值 / 智能体 |
+| GET | `/api/scenarios`… | 剧本（无剧透） |
+| POST | `/api/game/turn` | 同步一轮 |
+| POST | `/api/game/turn/stream` | SSE 一轮 |
 
-## 加自己的剧本
+SSE 事件：`start` · `roll` · `combat` · `san` · `vitals` · `status` · `delta` · `done` · `error`。
 
-把 Markdown 放进 `backend/scenarios/`，再导入（幂等）：
-
-```powershell
-.venv\Scripts\python.exe scripts\import_scenarios.py
-```
-
-```markdown
----
-id: my-scenario
-title: 我的剧本
-author: 你的名字
-era: 1925 年 · 某地
-players: 1~4 人
-duration: 2 小时
-difficulty: 新手友好
-tags: [调查, 密室]
 ---
 
-# 玩家简介
-（无剧透，显示在详情页）
+## 剧本 / 规则书
 
-## 开场引子
-（新建存档时作为 KP 第一段话）
-
-# KP 专属资料
-## 真相
-## 线索链
-## 关键检定
-## NPC
-## 结局倾向
-```
-
+**剧本：** `backend/scenarios/*.md` → `scripts/import_scenarios.py`  
 `# KP 专属资料` 之后只进 Chroma，不下发前端。
 
-## 规则书接入（官方 PDF）
-
-数值由 `app.rules.*` 引擎结算；LLM 只读「规则参考」约束叙事与建卡说明。  
-接入层：`backend/app/rules/rulebook.py`（建卡智能体与 KP 共用）。
+**规则书：** 数值仍走引擎；条文经 `rulebook.py` 注入建卡与 KP。
 
 ```powershell
-# 1) PDF → Markdown（建议放到 knowledge/private/，已 gitignore）
 .venv\Scripts\python.exe scripts\extract_pdf.py path\to\coc7.pdf
-
-# 2) 导入 Chroma
 .venv\Scripts\python.exe scripts\import_rules.py
-
-# 3) 确认：GET /api/rulebook/status 或大厅「规则书」状态点
+# GET /api/rulebook/status
 ```
 
-详见 `backend/knowledge/README.md`。导入后无需改业务代码。
+详见 `backend/knowledge/README.md`。
 
-## 玩法要点
+---
 
-- **建卡**：大厅「创建调查员」；开局用 `character_id` 从建卡库**克隆局内副本**（满血开局，不污染建卡库）
-- **战斗**：先攻排序、近战对抗、枪械射程、重伤/濒死；濒死可用「急救/包扎」尝试稳定
-- **理智**：`[[SAN:成功/失败]]` 由引擎结算；临时疯狂有症状与轮数，复杂调查行动会被压制
-- **KP 标记**（玩家不可见）：`[[SAN:]]` / `[[MOB:]]` / `[[COMBAT:END]]`
+## 自检脚本（改完先跑）
 
-## 注意事项
+均在 `backend/` 下，用 `.venv\Scripts\python.exe scripts\...`：
 
-- Chroma 首次检索会下载默认 embedding（约 80MB），需一次外网
-- 骰点与检定结论只由规则引擎产出
-- 若调查员列表仍有历史重复卡：`.venv\Scripts\python.exe scripts\cleanup_characters.py`
-- 不要把 `.env`、`knowledge/private/` 里的正版资料提交进仓库
+| 脚本 | 覆盖 |
+| --- | --- |
+| `check_graph_combat.py` | 路由 / 战斗 / 濒死急救 / 疯狂扣轮 / 标记 |
+| `check_sanity_combat.py` | SAN 与战斗数值不变量 |
+| `check_creation.py` / `check_creation_api.py` | 建卡引擎与 API |
+| `check_session_clone.py` | 开局克隆与删档清副本 |
+| `check_rules_kb.py` | 规则检索 |
+| `smoke_test.py` | health + 存档 + 一轮（需服务与依赖） |
+| `cleanup_characters.py` | 清理历史重复/孤儿 session 卡 |
+| `test_stream.py` | SSE 事件序列 |
 
-## 当前进度
+---
 
-- [x] 工程骨架与双 LLM Provider
-- [x] LangGraph 主图 + COC7 检定 / 建卡 / 战斗 / 理智引擎
-- [x] MySQL 持久化 + SSE 流式（含 combat / san / vitals / status）
-- [x] 剧本库分层存储（玩家可见 vs KP 专属）
-- [x] 角色创建流程 + 开局克隆 + 建卡库去重
-- [x] 临时疯狂（症状 / 轮数 / 行动压制）与战斗先攻、急救稳定
-- [x] 规则书接入层；大厅销毁调查档案 UI
+## Git / 代理（本机常见坑）
 
-### 下一步（可选）
+- 远程：`origin` → `https://github.com/MirroR0102/COC.git`，主分支 `main`。
+- 直连 GitHub 443 失败时，系统代理多为 `127.0.0.1:7892`；**不要改全局 git config**，单次推送示例：
 
-- [ ] 战利品 / 搜身；不定性疯狂疗程与恢复
-- [ ] 用户登录（当前统一 demo 账户）
-- [ ] 导入完整官方规则书后对照细校武器表 / 疯狂表
+```powershell
+$env:HTTPS_PROXY="http://127.0.0.1:7892"
+git -c http.proxy=http://127.0.0.1:7892 -c https.proxy=http://127.0.0.1:7892 push origin main
+```
+
+---
+
+## 已完成能力（摘要）
+
+- LangGraph KP + 检定/建卡/战斗/理智引擎 + 规则书接入层  
+- MySQL 持久化；SSE（combat/san/vitals/status）  
+- 剧本分层；建卡流程；开局克隆与去重；大厅删档  
+- 临时疯狂（症状/轮数/行动压制）；濒死急救不重开战斗  
+
+## 设计原则（改代码时保持）
+
+- 小改动、贴现有风格；不做无关重构。  
+- 前端暗色克苏鲁主题已有，扩展 UI 时复用 `theme.css` / `creation.css`。  
+- 新规则口径先写进 `app/rules/*` 与 check 脚本，再让 LLM 读 `rulebook` 叙事。  
+- 用户说「提交」通常指 commit；「上传 / 推送」才 push。
