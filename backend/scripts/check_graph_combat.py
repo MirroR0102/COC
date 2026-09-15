@@ -24,24 +24,26 @@ from app.graph.game import (  # noqa: E402
     _router,
     parse_markers,
 )
+from app.graph.state import GameState  # noqa: E402
 
 FAILED: list[str] = []
 
 
-def play_combat(state: dict) -> dict:
+def play_combat(state: GameState) -> GameState:
     """模拟玩家连点掷骰，直到本轮战斗出 combat_event。"""
-    out = dict(state)
-    pending = _pending_from_state(out)
-    if pending.get("kind") in COMBAT_ROLL_KINDS:
-        out = _roll({**out, "pending_roll": pending, "commit_roll": True})
+    pending = _pending_from_state(state)
+    if pending.get("kind") not in COMBAT_ROLL_KINDS:
+        return _combat_turn(state)
+    out: GameState = {**state, "pending_roll": pending, "commit_roll": True}
+    out = _roll(out)
+    out = _combat_turn(out)
+    guard = 0
+    while out.get("pending_roll") and guard < 12:
+        guard += 1
+        nxt: GameState = {**out, "commit_roll": True, "pending_roll": out["pending_roll"]}
+        out = _roll(nxt)
         out = _combat_turn(out)
-        guard = 0
-        while out.get("pending_roll") and guard < 12:
-            guard += 1
-            out = _roll({**out, "commit_roll": True, "pending_roll": out["pending_roll"]})
-            out = _combat_turn(out)
-        return out
-    return _combat_turn(out)
+    return out
 
 
 def check(name: str, cond: bool, detail: str = "") -> None:
@@ -112,7 +114,7 @@ check(
 random.seed(5)
 combat_ok = True
 first_sample = None
-for i in range(200):
+for _ in range(200):
     state = {
         "action": "我开枪射击那个邪教徒",
         "character": copy.deepcopy(CHARACTER),
@@ -120,12 +122,13 @@ for i in range(200):
         "status": {},
     }
     out = play_combat(state)
-    ev = out["combat_event"]
+    ev = out.get("combat_event") or {}
     ok = (
-        ev["player_attack"] is not None
+        bool(ev)
+        and ev.get("player_attack") is not None
         and ev["enemies"][0]["hp"] <= 11
         and ev["player"]["hp"] <= 12
-        and len(ev["log"]) >= 1
+        and len(ev.get("log") or []) >= 1
     )
     pa = ev["player_attack"]
     if pa.get("hit"):
@@ -149,8 +152,8 @@ for _ in range(60):
         "status": {},
     }
     out = play_combat(state)
-    ev = out["combat_event"]
-    if all(e["status"] != "alive" for e in ev["enemies"]):
+    ev = out.get("combat_event") or {}
+    if ev and all(e["status"] != "alive" for e in ev.get("enemies") or []):
         sweep_ok = out["combat"]["active"] is False and out["combat"]["status"] == "cleared"
         if sweep_ok:
             break
@@ -185,7 +188,7 @@ for _ in range(80):
         "status": {"dying": True},
     }
     out = play_combat(state)
-    log_text = "；".join(out["combat_event"]["log"])
+    log_text = "；".join((out.get("combat_event") or {}).get("log") or [])
     dying_ok = dying_ok and "濒死维持" in log_text
     if out["status"].get("dead"):
         died_seen = True
@@ -210,8 +213,8 @@ for _ in range(80):
         "status": {"dying": True},
     }
     out = play_combat(state)
-    ev = out["combat_event"]
-    if "急救" in "；".join(ev["log"]) and not out["status"].get("dying") and not out["status"].get("dead"):
+    ev = out.get("combat_event") or {}
+    if "急救" in "；".join(ev.get("log") or []) and not out["status"].get("dying") and not out["status"].get("dead"):
         stabilize_ok = (
             ev.get("kind") == "dying"
             and out["combat"]["active"] is False
