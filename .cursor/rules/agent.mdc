@@ -1,0 +1,10 @@
+---
+description: 新对话先读 AGENT.md；完成后同步 README.md 与 AGENT.md
+alwaysApply: true
+---
+
+# 智能体入口
+
+开工前读仓库根目录 `AGENT.md`（不要把 `README.md` 当智能体手册）。
+
+完成用户明确要求的工作之后，必须**同时修改** `AGENT.md` 与 `README.md`，待办、已完成、约束与 API 口径保持一致。未同步这两份文件视为任务未完成。

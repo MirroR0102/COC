@@ -6,47 +6,12 @@
 仓库：https://github.com/MirroR0102/COC  
 本机默认：后端 `127.0.0.1:8000`，前端 `http://localhost:5173`，API 文档 `/docs`。
 
+**文档分工：** 人类读本 README；后续智能体请只读仓库根目录 [`AGENT.md`](./AGENT.md)。  
+完成一项开发任务后，必须**同时更新** `README.md` 与 `AGENT.md`，两份口径保持一致。
+
 ---
 
-## 给后续智能体（先读这段）
-
-读完本节即可动手，不必先通读全仓。
-
-### 硬约束（违反即视为回归）
-
-1. **骰点与数值结算只走** `backend/app/rules/*`（dice / combat / sanity / creation），**禁止**让 LLM 编造出目或伤害。
-2. **玩家骰必须等点击**：调查技能、战斗中的攻击/闪避/逃离/急救、以及 SAN 检定，都是 `await_roll` → 玩家点按钮 → 规则引擎出目。KP 在出目前不得叙述成败。
-3. 敌人攻击骰、伤害骰、濒死体质维持仍由引擎自动掷。
-4. KP 叙事用 LangGraph：见 `app/graph/game.py`。
-5. 系统标记由 KP 文本产出、引擎执行：`[[SAN:成功/失败]]` / `[[MOB:...]]` / `[[COMBAT:END]]`；入库与下发前必须剥离，玩家不可见。SAN 标记只宣布检定，出目等玩家点击。
-6. 开局用建卡库 `character_id` **克隆**局内副本（`origin=session`）；建卡库列表不含 session 副本。
-7. 显式 `session_id` 若存档已删 → **404**，禁止静默新建「复活」空档。
-8. 濒死轮只做维持/急救，**禁止**急救成功后自动重开战斗挨打。
-9. 临时疯狂轮数在 **router** 扣减（narrate 之前），复杂调查行动可被压制。
-10. 勿提交：`.env`、`backend/knowledge/private/`、`.venv`、密钥。
-
-### 改哪里
-
-| 目标 | 优先打开 |
-| --- | --- |
-| KP 流程 / 标记 / 战斗轮 / 疯狂 | `backend/app/graph/game.py`、`state.py` |
-| 检定 / 建卡公式 / 战斗 / SAN | `backend/app/rules/{dice,creation,combat,sanity}.py` |
-| 规则书注入（PDF 到位后自动生效） | `backend/app/rules/rulebook.py`、`knowledge/README.md` |
-| HTTP / SSE / 存档 | `backend/app/api/routes.py` |
-| 角色 CRUD / 建卡 API | `backend/app/api/{characters,creation}.py`、`db/crud.py` |
-| 创建智能体 | `backend/app/agents/creation.py` |
-| 大厅 / 跑团 UI / 建卡页 | `frontend/src/pages/{Lobby,Game,Create}.tsx` |
-| 前端 API 类型与 SSE | `frontend/src/api/client.ts` |
-
-### 建议工作流
-
-1. 改规则/图节点 → 跑对应 `scripts/check_*.py`（见下方「自检」）。
-2. 改 API/存档 → 必要时 `smoke_test.py`；注意删档 404、克隆隔离。
-3. 改前端 → `npm.cmd run dev`，大厅与 `/game/:id` 看 SSE 卡片与侧栏 vitals。
-4. 提交前：`git status`；推 GitHub 若 443 失败，走本机代理（常见 `127.0.0.1:7892`）。
-5. 用户未明确要求时：**不要**擅自 `git push` / 改 git config。
-
-### 当前待办（可接着做）
+## 当前待办
 
 - [ ] **建卡过程玩家掷骰**：属性生成 / 单属性重掷改为点击按钮出目，而不是后端一次性生成
 - [ ] 战利品 / 搜身钩子
@@ -70,7 +35,8 @@
 
 ```
 COC/
-├── README.md                 # 本文件（人类 + 智能体入口）
+├── README.md                 # 本文件（人类入口）
+├── AGENT.md                  # 智能体入口（新对话只读这一份）
 ├── backend/
 │   ├── app/
 │   │   ├── main.py           # 挂载路由、静态 /uploads
@@ -199,8 +165,9 @@ SSE 事件：`start` · `pending_roll` · `roll` · `combat` · `san` · `vitals
 
 | 脚本 | 覆盖 |
 | --- | --- |
-| `check_graph_combat.py` | 路由 / 战斗 / 濒死急救 / 疯狂扣轮 / 标记 |
+| `check_graph_combat.py` | 路由 / 战斗 / 濒死急救 / 疯狂扣轮 / 标记 / 玩家连点掷骰 |
 | `check_sanity_combat.py` | SAN 与战斗数值不变量 |
+| `check_combat_flow.py` | API 级联调：战斗/SAN/技能点击掷骰 |
 | `check_creation.py` / `check_creation_api.py` | 建卡引擎与 API |
 | `check_session_clone.py` | 开局克隆与删档清副本 |
 | `check_rules_kb.py` | 规则检索 |
@@ -237,3 +204,4 @@ git -c http.proxy=http://127.0.0.1:7892 -c https.proxy=http://127.0.0.1:7892 pus
 - 前端暗色克苏鲁主题已有，扩展 UI 时复用 `theme.css` / `creation.css`。  
 - 新规则口径先写进 `app/rules/*` 与 check 脚本，再让 LLM 读 `rulebook` 叙事。  
 - 用户说「提交」通常指 commit；「上传 / 推送」才 push。
+- 完成开发任务后必须同时改 `README.md` 与 `AGENT.md`。
