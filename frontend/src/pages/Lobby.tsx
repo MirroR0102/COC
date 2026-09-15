@@ -61,7 +61,17 @@ export default function Lobby() {
   useEffect(() => {
     health()
       .then(setInfo)
-      .catch(() => setInfo(null))
+      .catch(() =>
+        setInfo({
+          status: 'error',
+          version: '',
+          llm_provider: '',
+          llm_ready: false,
+          mysql_ready: false,
+          chroma_ready: false,
+          rulebook_ready: false,
+        }),
+      )
     listScenarios()
       .then((r) => setScenarios(r.items))
       .catch((e: Error) => setError(`无法读取剧本库：${e.message}`))
@@ -173,6 +183,11 @@ export default function Lobby() {
             >
               编辑
             </button>
+          )}
+          {characters.length === 0 && (
+            <span className="lobby-hint" style={{ margin: 0 }}>
+              还没有自定义调查员 —— 点「创建」或直接用默认卡特开局
+            </span>
           )}
         </div>
 

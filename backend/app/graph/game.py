@@ -275,28 +275,46 @@ def _insanity_blocks_action(action: str, status: dict) -> bool:
 
 
 def _router(state: GameState) -> GameState:
-    """路由节点：决定本轮走 战斗结算 / 技能检定 / 直接叙事。"""
+    """路由节点：决定本轮走 战斗结算 / 技能检定 / 直接叙事。
+
+    临时疯狂轮数在此扣减（narrate 之前），KP 能看到正确剩余轮数与「刚结束」提示。
+    """
     action = (state.get("action") or "").strip()
     status = dict(state.get("status") or {})
     status.pop("insanity_just_ended", None)
     combat = state.get("combat") or {}
+    tick_note = None
+    if action:
+        status, tick_note = _tick_insanity(status, acted=True)
+
+    notes = list(state.get("sys_notes") or [])
+    if tick_note:
+        notes = [*notes, tick_note]
 
     # 临时疯狂：复杂调查类行动本轮不掷技能，改走叙事（按症状发作）
     if _insanity_blocks_action(action, status):
         return {
             **state,
             "status": status,
+            "sys_notes": notes,
             "route": "narrate",
             "needs_roll": False,
             "action_blocked_by_insanity": True,
         }
 
     if status.get("dying") or (combat.get("active") and action):
-        return {**state, "status": status, "route": "combat", "needs_roll": False}
+        return {
+            **state,
+            "status": status,
+            "sys_notes": notes,
+            "route": "combat",
+            "needs_roll": False,
+        }
     needs_roll = bool(action) and _match_skill(action) is not None
     return {
         **state,
         "status": status,
+        "sys_notes": notes,
         "route": "roll" if needs_roll else "narrate",
         "needs_roll": needs_roll,
     }
@@ -324,8 +342,19 @@ def _combat_turn(state: GameState) -> GameState:
     action = state.get("action") or ""
     logs: list[str] = []
 
-    if not combat.get("active") and any(e.get("status") == "alive" for e in enemies):
-        combat = {"active": True, "round": int(combat.get("round") or 1), "enemies": enemies, "status": "fighting"}
+    # 濒死/死亡期间不自动重开战斗（避免急救成功后立刻挨打）
+    was_dying = bool(status.get("dying") or status.get("dead"))
+    if (
+        not was_dying
+        and not combat.get("active")
+        and any(e.get("status") == "alive" for e in enemies)
+    ):
+        combat = {
+            "active": True,
+            "round": int(combat.get("round") or 1),
+            "enemies": enemies,
+            "status": "fighting",
+        }
     combat.setdefault("status", "fighting")
     combat.setdefault("round", 1)
     combat["enemies"] = enemies
@@ -333,7 +362,7 @@ def _combat_turn(state: GameState) -> GameState:
     gun_ready = _pick_weapon(action) in COMBAT.WEAPONS and not COMBAT.WEAPONS.get(
         _pick_weapon(action), {}
     ).get("melee", False)
-    # 先攻简报（玩家 + 存活敌人）
+    # 先攻简报（玩家 + 存活敌人）；濒死结算轮不展示先攻
     order = COMBAT.initiative_order(
         [
             {
@@ -354,17 +383,19 @@ def _combat_turn(state: GameState) -> GameState:
             ],
         ]
     )
-    if order and combat.get("active"):
+    if order and combat.get("active") and not was_dying:
         order_text = " → ".join(f"{a['name']}({a['initiative']})" for a in order)
         logs.append(f"先攻顺序：{order_text}")
 
-    # ── 濒死：急救可稳定；否则每轮体质维持 ──
+    # ── 濒死：急救可稳定；否则每轮体质维持（本轮不再进入攻击/反击）──
     if status.get("dying") and not status.get("dead"):
         if _is_stabilize(action):
             aid = skill_check(_skill_value(state, "急救"))
             if aid["success"]:
                 status["dying"] = False
                 character["hp"] = max(1, int(character.get("hp") or 0))
+                combat["active"] = False
+                combat["status"] = "stabilized"
                 logs.append(
                     f"急救：D100={aid['roll']} ≤ {aid['target']} —— 伤势稳定下来，脱离濒死"
                 )
@@ -391,6 +422,37 @@ def _combat_turn(state: GameState) -> GameState:
                 combat["active"] = False
                 combat["status"] = "player_dead"
                 logs.append(f"濒死维持：体质检定 D100={cc['roll']} > {cc['target']} —— 你倒下了")
+
+        # 濒死轮只做维持/急救，不进入攻击与敌人反击
+        event = {
+            "round": int(combat.get("round") or 1),
+            "kind": "dying",
+            "player_attack": None,
+            "enemy_attacks": [],
+            "initiative": [],
+            "enemies": [
+                {"name": e["name"], "hp": e.get("hp"), "hp_max": e.get("hp_max"), "status": e.get("status", "alive")}
+                for e in enemies
+            ],
+            "player": {
+                "hp": character.get("hp"),
+                "hp_max": character.get("hp_max"),
+                "status": (
+                    "dead" if status.get("dead") else
+                    "dying" if status.get("dying") else "ok"
+                ),
+            },
+            "log": logs,
+        }
+        combat["enemies"] = enemies
+        return {
+            **state,
+            "character": character,
+            "combat": combat,
+            "status": status,
+            "combat_event": event,
+            "phase": "combat",
+        }
 
     player_attack = None
     enemy_attacks: list[dict] = []
@@ -542,7 +604,6 @@ def _resolve(state: GameState) -> GameState:
     status = dict(state.get("status") or {})
     daily = int(state.get("daily_san_loss") or 0)
     san_event = None
-    bout_just_started = False
 
     for marker in markers:
         kind, args = marker.get("kind"), marker.get("args", "")
@@ -567,7 +628,6 @@ def _resolve(state: GameState) -> GameState:
                     "total": int(bout["rounds"]),
                     "symptom": bout.get("symptom") or SANITY.pick_bout_symptom(),
                 }
-                bout_just_started = True
             if event.get("daily", {}).get("indefinite"):
                 status["indefinite_insanity"] = True
         elif kind == "MOB":
@@ -579,13 +639,8 @@ def _resolve(state: GameState) -> GameState:
                 combat["active"] = False
                 combat["status"] = "ended"
 
-    # 本轮有玩家行动则消耗一层临时疯狂（本回合刚触发的不扣，从下一轮开始）
-    action = (state.get("action") or "").strip()
-    tick_note = None
-    if action and not bout_just_started:
-        status, tick_note = _tick_insanity(status, acted=True)
-
-    out = {
+    # 临时疯狂轮数已在 router 扣减；本回合刚触发的 bout 从下一轮开始计
+    return {
         **state,
         "character": character,
         "combat": combat,
@@ -594,11 +649,6 @@ def _resolve(state: GameState) -> GameState:
         "san_event": san_event,
         "phase": "end",
     }
-    if tick_note:
-        notes = list(state.get("sys_notes") or [])
-        notes.append(tick_note)
-        out["sys_notes"] = notes
-    return out
 
 
 async def _narrate(state: GameState) -> GameState:

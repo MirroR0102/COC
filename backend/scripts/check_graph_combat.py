@@ -146,6 +146,55 @@ for _ in range(80):
 check("濒死维持检定必执行", dying_ok)
 check("濒死结果有生有死（概率分支正常）", died_seen and survived_seen)
 
+# ── 濒死急救：有存活敌人时不得重开战斗挨打 ──
+random.seed(1)
+stabilize_ok = False
+for _ in range(80):
+    state = {
+        "action": "我对自己急救包扎",
+        "character": {**copy.deepcopy(CHARACTER), "hp": 0},
+        "combat": {
+            "active": False,
+            "round": 2,
+            "enemies": [copy.deepcopy(mob)],
+            "status": "player_dying",
+        },
+        "status": {"dying": True},
+    }
+    out = _combat_turn(state)
+    ev = out["combat_event"]
+    if "急救" in "；".join(ev["log"]) and not out["status"].get("dying") and not out["status"].get("dead"):
+        stabilize_ok = (
+            ev.get("kind") == "dying"
+            and out["combat"]["active"] is False
+            and len(ev.get("enemy_attacks") or []) == 0
+            and int(out["character"]["hp"]) >= 1
+        )
+        break
+check("濒死急救成功：不重开战斗、无敌人反击", stabilize_ok)
+
+# ── 临时疯狂：router 扣轮数，调查行动被压制 ──
+r_insane = _router({
+    "action": "我仔细侦查房间",
+    "combat": {},
+    "status": {"insanity": {"remaining": 2, "total": 3, "symptom": "狂笑"}},
+    "sys_notes": [],
+})
+check("疯狂中调查 → narrate 且压制", r_insane["route"] == "narrate" and r_insane.get("action_blocked_by_insanity"))
+check("router 扣减疯狂轮数 2→1", (r_insane.get("status") or {}).get("insanity", {}).get("remaining") == 1)
+
+r_end = _router({
+    "action": "我继续跑",
+    "combat": {},
+    "status": {"insanity": {"remaining": 1, "total": 3, "symptom": "狂笑"}},
+    "sys_notes": [],
+})
+check(
+    "最后一轮疯狂结束",
+    (r_end.get("status") or {}).get("insanity") is None
+    and (r_end.get("status") or {}).get("insanity_just_ended") is True,
+)
+
 # ── 标记结算：SAN ──
 random.seed(21)
 state = {

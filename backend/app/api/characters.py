@@ -108,6 +108,9 @@ def update_character(character_id: int, payload: dict[str, Any], db: Session = D
 
 @router.delete("/{character_id}")
 def delete_character(character_id: int, db: Session = Depends(get_db)) -> dict:
-    if not crud.delete_character(db, character_id):
-        raise HTTPException(status_code=404, detail="角色卡不存在")
+    try:
+        if not crud.delete_character(db, character_id):
+            raise HTTPException(status_code=404, detail="角色卡不存在")
+    except ValueError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
     return {"ok": True}

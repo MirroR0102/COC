@@ -21,9 +21,14 @@ type Message =
   | { id: number; role: 'san'; san: SanEvent }
   | { id: number; role: 'combat'; combat: CombatEvent }
 
-/** 拗掉 KP 回复里的系统标记（[[SAN:..]] / [[MOB:..]] / [[COMBAT:END]]），流式时也拗掉残缺尾巴。 */
+/** 剥掉 KP 回复里的系统标记与残留标签行（与后端 parse_markers 对齐）。 */
 const stripMarkers = (text: string) =>
-  text.replace(/\[\[[^\]]*\]\]\s*/g, '').replace(/\[\[[^\]]*$/, '')
+  text
+    .replace(/\[\[[^\]]*\]\]\s*/g, '')
+    .replace(/\[\[[^\]]*$/, '')
+    .replace(/^[ \t]*(?:系统指令|系统标记|系统提示|指令|标记)[ \t]*[:：]?[ \t]*$/gm, '')
+    .replace(/\n{3,}/g, '\n\n')
+    .trim()
 
 const PLAYER_STATUS: Record<string, string> = { dead: '已倒下', dying: '濒死', unconscious: '昏迷' }
 
@@ -130,11 +135,17 @@ function SanCard({ event }: { event: SanEvent }) {
 
 /** 战斗轮结算卡：敌人血条 + 本回合日志。 */
 function CombatCard({ event }: { event: CombatEvent }) {
+  const dyingRound = event.kind === 'dying' || event.player.status === 'dying'
+  const title = dyingRound
+    ? event.player.status === 'ok'
+      ? '急救 · 伤势稳定'
+      : '濒死结算'
+    : `战斗 · 第 ${event.round} 轮`
   return (
     <div className="msg msg-combat rise">
       <div className="combat-card">
         <div className="combat-head">
-          <span className="combat-title">战斗 · 第 {event.round} 轮</span>
+          <span className="combat-title">{title}</span>
           {event.player.status !== 'ok' && (
             <span className="combat-tag">{PLAYER_STATUS[event.player.status] ?? event.player.status}</span>
           )}
@@ -142,7 +153,7 @@ function CombatCard({ event }: { event: CombatEvent }) {
             你 <b>{event.player.hp}</b>/{event.player.hp_max}
           </span>
         </div>
-        {event.enemies.length > 0 && (
+        {!dyingRound && event.enemies.length > 0 && (
           <div className="combat-enemies">
             {event.enemies.map((e) => {
               const pct =
@@ -256,7 +267,15 @@ export default function Game() {
         onSan: (san) =>
           setMessages((m) => insertBeforeKp(m, { id: nextId.current++, role: 'san', san })),
         onVitals: (v: Vitals) =>
-          setCharacter((c) => ({ ...c, hp: v.hp, san: v.san, mp: v.mp })),
+          setCharacter((c) => ({
+            ...c,
+            hp: v.hp,
+            hp_max: v.hp_max ?? c.hp_max,
+            san: v.san,
+            san_max: v.san_max ?? c.san_max,
+            mp: v.mp,
+            mp_max: v.mp_max ?? c.mp_max,
+          })),
         onStatus: (status) => setGameStatus(status),
         onDone: (payload) =>
           setMessages((m) =>
@@ -278,13 +297,20 @@ export default function Game() {
           ),
       })
     } catch (e) {
+      const msg = (e as Error).message
       setMessages((m) =>
         m.map((x) =>
           x.id === kpId && x.role === 'kp'
-            ? { ...x, content: `（与守秘人的联系中断了：${(e as Error).message}）` }
+            ? {
+                ...x,
+                content: msg.includes('不存在') || msg.includes('销毁')
+                  ? `（这份档案已不存在：${msg}。请返回大厅重新开局。）`
+                  : `（与守秘人的联系中断了：${msg}）`,
+              }
             : x,
         ),
       )
+      if (msg.includes('不存在') || msg.includes('销毁')) setError(msg)
     } finally {
       setBusy(false)
     }

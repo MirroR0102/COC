@@ -178,14 +178,20 @@ def delete_session(session_id: str, db: Session = Depends(get_db)) -> dict:
 
 # ═══════════ 跑团单轮 ═══════════
 def _prepare_turn(db: Session, req: TurnRequest) -> dict[str, Any]:
-    """确定存档 id、读取上下文历史、角色卡、所属剧本与持久化状态（存档不存在时自动新建）。"""
+    """确定存档 id、读取上下文历史、角色卡、所属剧本与持久化状态。
+
+    显式传入 session_id 但存档已删 → 404（避免删档后回合请求「复活」空档）。
+    未传 session_id 时才自动新建。
+    """
     user = crud.ensure_demo_user(db)
-    gs = crud.get_session(db, req.session_id) if req.session_id else None
-    if gs is None:
-        sid = req.session_id or str(uuid.uuid4())
-        gs = crud.create_session(db, user.id, sid, title="未命名剧本")
-    else:
+    if req.session_id:
+        gs = crud.get_session(db, req.session_id)
+        if gs is None:
+            raise HTTPException(status_code=404, detail="存档不存在或已被销毁")
         sid = gs.id
+    else:
+        sid = str(uuid.uuid4())
+        gs = crud.create_session(db, user.id, sid, title="未命名剧本")
 
     # 上下文优先取库里的历史（前端不传 history 也能保持连贯）；
     # 理智/战斗结果会以「系统简报」形式回嗂给 KP，保证叙事连贯。
@@ -366,6 +372,24 @@ async def game_turn_stream(req: TurnRequest, db: Session = Depends(get_db)):
                         node_combat = payload.get("combat_event")
                         if node == "combat" and node_combat:
                             yield _sse("combat", {"combat": node_combat})
+                            # 战斗结算后立刻推数值，避免侧栏等到整轮结束才刷新
+                            ch = payload.get("character") or {}
+                            if ch:
+                                yield _sse(
+                                    "vitals",
+                                    {
+                                        "vitals": {
+                                            "hp": int(ch.get("hp") or 0),
+                                            "hp_max": ch.get("hp_max"),
+                                            "san": int(ch.get("san") or 0),
+                                            "san_max": ch.get("san_max"),
+                                            "mp": int(ch.get("mp") or 0),
+                                            "mp_max": ch.get("mp_max"),
+                                        }
+                                    },
+                                )
+                            if payload.get("status") is not None:
+                                yield _sse("status", {"status": payload["status"]})
         except Exception as exc:  # 流中异常也走标准事件，前端可提示
             yield _sse("error", {"message": f"{type(exc).__name__}: {exc}"})
             return

@@ -141,6 +141,8 @@ def clone_character_for_session(db: Session, user_id: int, source_id: int) -> Ch
     source = db.get(Character, source_id)
     if source is None or source.user_id != user_id:
         return None
+    if source.origin == "session":
+        raise ValueError("不能从局内副本再次克隆，请选择建卡库中的调查员")
     data = source.to_dict()
     data.pop("id", None)
     data["origin"] = "session"
@@ -166,6 +168,11 @@ def delete_character(db: Session, character_id: int) -> bool:
     char = db.get(Character, character_id)
     if char is None:
         return False
+    in_use = db.scalar(
+        select(GameSession.id).where(GameSession.character_id == character_id).limit(1)
+    )
+    if in_use is not None:
+        raise ValueError("该调查员仍绑定在调查档案中，请先销毁相关存档")
     db.delete(char)
     db.commit()
     return True

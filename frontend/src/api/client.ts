@@ -27,6 +27,7 @@ export interface SanEvent {
 /** 战斗事件（一个战斗轮结算），对应后端 combat 节点的 combat_event。 */
 export interface CombatEvent {
   round: number
+  kind?: string
   player_attack: Record<string, unknown> | null
   enemy_attacks: Record<string, unknown>[]
   enemies: { name: string; hp: number | null; hp_max: number | null; status: string }[]
@@ -260,7 +261,16 @@ export async function gameTurnStream(
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ session_id: sessionId, action }),
   })
-  if (!res.ok || !res.body) throw new Error(`HTTP ${res.status}`)
+  if (!res.ok || !res.body) {
+    let detail = `HTTP ${res.status}`
+    try {
+      const body = (await res.json()) as { detail?: string }
+      if (body?.detail) detail = body.detail
+    } catch {
+      /* ignore */
+    }
+    throw new Error(detail)
+  }
 
   const dispatch = (event: string, raw: string) => {
     let payload: StreamPayload
