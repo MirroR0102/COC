@@ -1,0 +1,286 @@
+"""本地 JSON 会话。只保存状态，不掷骰，也不在这里回复生命。"""
+from __future__ import annotations
+
+import json
+import os
+import re
+import threading
+import uuid
+from copy import deepcopy
+from datetime import datetime, timezone
+from pathlib import Path
+
+from app.config import BACKEND_DIR
+from app.scenarios.loader import require_scenario
+
+_LOCK = threading.Lock()
+_ID = re.compile(r"^[a-f0-9]{32}$")
+
+
+class SessionNotFound(LookupError):
+    pass
+
+
+def sessions_dir() -> Path:
+    override = os.environ.get("COC_SESSIONS_DIR", "").strip()
+    if override:
+        return Path(override)
+    return BACKEND_DIR / "data" / "sessions"
+
+
+def create_session(body: dict) -> dict:
+    investigator = _investigator(body.get("investigator"))
+    now = _now()
+    document = {
+        "id": uuid.uuid4().hex,
+        "name": _text(body.get("name") or investigator["name"], 80) or investigator["name"],
+        "created_at": now,
+        "updated_at": now,
+        "scenario_id": _known_scenario(body.get("scenario_id")),
+        "notes": _text(body.get("notes") or "", 2000),
+        "investigator": investigator,
+        "log": [],
+        "pending_roll": None,
+    }
+    with _LOCK:
+        _write(document)
+    return document
+
+
+def list_sessions() -> list[dict]:
+    folder = sessions_dir()
+    if not folder.is_dir():
+        return []
+    rows = []
+    for path in folder.glob("*.json"):
+        try:
+            document = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, UnicodeError, json.JSONDecodeError):
+            continue
+        if not isinstance(document, dict) or not document.get("id"):
+            continue
+        investigator = document.get("investigator") if isinstance(document.get("investigator"), dict) else {}
+        rows.append(
+            {
+                "id": document["id"],
+                "name": document.get("name") or "未名会话",
+                "created_at": document.get("created_at"),
+                "updated_at": document.get("updated_at"),
+                "scenario_id": document.get("scenario_id"),
+                "pending": bool(document.get("pending_roll")),
+                "hp": investigator.get("hp"),
+                "san": investigator.get("san"),
+            }
+        )
+    rows.sort(key=lambda item: str(item.get("updated_at") or ""), reverse=True)
+    return rows
+
+
+def get_session(session_id: str) -> dict:
+    path = _path(session_id)
+    if not path.is_file():
+        raise SessionNotFound(session_id)
+    try:
+        document = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeError, json.JSONDecodeError) as exc:
+        raise ValueError("会话文件无法读取") from exc
+    if not isinstance(document, dict):
+        raise ValueError("会话文件无法读取")
+    return document
+
+
+def update_session(session_id: str, patch: dict) -> dict:
+    """合并名称、备注、剧本号和待掷状态。生命、魔法、理智、属性和技能不在这里改。"""
+    with _LOCK:
+        document = get_session(session_id)
+        if patch.get("name") is not None:
+            document["name"] = _text(patch.get("name"), 80) or document["name"]
+        if patch.get("notes") is not None:
+            document["notes"] = _text(patch.get("notes"), 2000)
+        if "scenario_id" in patch:
+            document["scenario_id"] = _known_scenario(patch.get("scenario_id"))
+        if patch.get("clear_pending"):
+            document["pending_roll"] = None
+        elif patch.get("pending_roll") is not None:
+            pending = patch["pending_roll"]
+            if not isinstance(pending, dict):
+                raise ValueError("pending_roll 必须是对象")
+            document["pending_roll"] = pending
+        if patch.get("investigator") is not None:
+            _reject_sheet_edits(document["investigator"], patch["investigator"])
+            incoming = patch["investigator"]
+            if isinstance(incoming, dict) and incoming.get("name"):
+                document["investigator"]["name"] = _text(incoming.get("name"), 80) or document["investigator"]["name"]
+        document["updated_at"] = _now()
+        _write(document)
+        return document
+
+
+def clone_session(session_id: str, scope: str = "full") -> dict:
+    if scope not in {"full", "investigator"}:
+        raise ValueError("scope 只能是 full 或 investigator")
+    source = get_session(session_id)
+    now = _now()
+    document = deepcopy(source)
+    document["id"] = uuid.uuid4().hex
+    document["created_at"] = now
+    document["updated_at"] = now
+    document["name"] = _text(f"{source.get('name') or '会话'} 副本", 80)
+    if scope == "investigator":
+        document["log"] = []
+        document["pending_roll"] = None
+        document["notes"] = ""
+    with _LOCK:
+        _write(document)
+    return document
+
+
+def delete_session(session_id: str) -> None:
+    path = _path(session_id)
+    if not path.is_file():
+        raise SessionNotFound(session_id)
+    path.unlink()
+
+
+def apply_engine_events(session_id: str, events: list[dict]) -> dict:
+    """把规则引擎已经给出的 pending、体征和叙事记进会话。不在这里重算。"""
+    with _LOCK:
+        document = get_session(session_id)
+        lines: list[dict] = []
+        saw_pending = False
+        finished = False
+        for item in events:
+            if not isinstance(item, dict):
+                continue
+            name = item.get("event")
+            data = item.get("data") if isinstance(item.get("data"), dict) else {}
+            if name == "pending_roll":
+                saw_pending = True
+                document["pending_roll"] = data
+                lines.append({"event": "pending_roll", "summary": "等待掷骰"})
+            elif name == "roll":
+                kind = data.get("kind") or "检定"
+                roll = data.get("roll")
+                level = data.get("level") or ""
+                lines.append({"event": "roll", "summary": f"{kind} {roll} {level}".strip()})
+            elif name == "vitals":
+                _apply_vitals(document, data)
+                lines.append({"event": "vitals", "summary": _vital_summary(data)})
+            elif name == "narration":
+                text = str(data.get("text") or "").strip()
+                if text:
+                    lines.append({"event": "narration", "summary": text[:240]})
+            elif name == "done":
+                finished = True
+        if finished and not saw_pending:
+            document["pending_roll"] = None
+        now = _now()
+        document["log"] = (list(document.get("log") or []) + [{"at": now, **line} for line in lines])[-40:]
+        document["updated_at"] = now
+        _write(document)
+        return document
+
+
+def _apply_vitals(document: dict, data: dict) -> None:
+    investigator = document["investigator"]
+    identity = {str(investigator.get("id") or ""), str(investigator.get("name") or "")}
+    identity.discard("")
+    people = data.get("people") if isinstance(data.get("people"), list) else []
+    for person in people:
+        if not isinstance(person, dict):
+            continue
+        if str(person.get("id") or "") not in identity:
+            continue
+        hp = person.get("hp")
+        if isinstance(hp, int) and not isinstance(hp, bool):
+            if hp < 0:
+                hp = 0
+            max_hp = investigator.get("max_hp")
+            if isinstance(max_hp, int) and not isinstance(max_hp, bool) and max_hp > 0 and hp > max_hp:
+                hp = max_hp
+            investigator["hp"] = hp
+    san = data.get("san")
+    if isinstance(san, int) and not isinstance(san, bool) and san >= 0:
+        investigator["san"] = san
+
+
+def _vital_summary(data: dict) -> str:
+    parts = []
+    if isinstance(data.get("san"), int) and not isinstance(data.get("san"), bool):
+        parts.append(f"理智 {data['san']}")
+    if isinstance(data.get("damage"), int) and not isinstance(data.get("damage"), bool):
+        parts.append(f"伤害 {data['damage']}")
+    return "，".join(parts) or "体征已更新"
+
+
+def _reject_sheet_edits(current: dict, incoming: object) -> None:
+    if not isinstance(incoming, dict):
+        raise ValueError("investigator 必须是对象")
+    for key in ("hp", "max_hp", "mp", "san", "stats", "skills", "derived"):
+        if key not in incoming:
+            continue
+        if incoming[key] != current.get(key):
+            raise ValueError("存档不能直接改生命、魔法、理智、属性或技能。这些数字只在建卡时记入，或由规则回合写回。")
+
+
+def _investigator(raw: object) -> dict:
+    if raw is None:
+        raw = {}
+    if not isinstance(raw, dict):
+        raise ValueError("investigator 必须是对象")
+    hp = _nonneg(raw.get("hp", 0), "hp")
+    max_hp = _nonneg(raw.get("max_hp", hp), "max_hp")
+    if hp > max_hp:
+        raise ValueError("当前生命不能高于最大生命")
+    name = _text(raw.get("name") or "未名调查员", 80) or "未名调查员"
+    return {
+        "id": _text(raw.get("id") or name, 80) or name,
+        "name": name,
+        "age": raw.get("age") if isinstance(raw.get("age"), int) and not isinstance(raw.get("age"), bool) else None,
+        "stats": raw.get("stats") if isinstance(raw.get("stats"), dict) else {},
+        "derived": raw.get("derived") if isinstance(raw.get("derived"), dict) else {},
+        "skills": raw.get("skills") if isinstance(raw.get("skills"), list) else [],
+        "hp": hp,
+        "max_hp": max_hp,
+        "mp": _nonneg(raw.get("mp", 0), "mp"),
+        "san": _nonneg(raw.get("san", 0), "san"),
+    }
+
+
+def _nonneg(value: object, label: str) -> int:
+    if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+        raise ValueError(f"{label} 必须是非负整数")
+    return value
+
+
+def _text(value: object, limit: int) -> str:
+    return str(value or "").strip()[:limit]
+
+
+def _known_scenario(value: object) -> str | None:
+    if value is None or value == "":
+        return None
+    text = _text(value, 80)
+    if not text:
+        return None
+    require_scenario(text)
+    return text
+
+
+def _now() -> str:
+    return datetime.now(timezone.utc).isoformat()
+
+
+def _path(session_id: str) -> Path:
+    if not isinstance(session_id, str) or not _ID.fullmatch(session_id):
+        raise SessionNotFound(str(session_id))
+    return sessions_dir() / f"{session_id}.json"
+
+
+def _write(document: dict) -> None:
+    folder = sessions_dir()
+    folder.mkdir(parents=True, exist_ok=True)
+    target = _path(document["id"])
+    temporary = target.with_suffix(".json.tmp")
+    temporary.write_text(json.dumps(document, ensure_ascii=False, indent=2), encoding="utf-8")
+    temporary.replace(target)

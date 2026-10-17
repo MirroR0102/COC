@@ -1,11 +1,4 @@
-"""开发服务器启动脚本。
-
-可直接用绝对路径执行（无需先切换工作目录）：
-
-    .venv\\Scripts\\python.exe run.py
-
-脚本会把自身所在目录加入 sys.path，保证 app 包可导入。
-"""
+"""开发服务器。在 backend/ 下执行：.venv\\Scripts\\python.exe run.py"""
 import sys
 from pathlib import Path
 

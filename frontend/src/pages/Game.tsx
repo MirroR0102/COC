@@ -1,600 +1,741 @@
-import { useCallback, useEffect, useRef, useState } from 'react'
-import { Link, useParams } from 'react-router-dom'
-import {
-  gameRollStream,
-  gameTurnStream,
-  getSession,
-  type CharacterData,
-  type CombatEvent,
-  type GameStatus,
-  type PendingRoll,
-  type RollResult,
-  type SanEvent,
-  type Vitals,
-} from '../api/client'
-import Dice from '../components/Dice'
-import StatBar from '../components/StatBar'
-import { DEFAULT_CHARACTER, WELCOME_TEXT } from '../data/defaults'
+import { useEffect, useMemo, useRef, useState } from 'react'
+import { Link, useSearchParams } from 'react-router-dom'
+import { act, getScenario, getSession, updateSession, type ActPayload, type GameEvent, type GameSession } from '../api/client'
+import { Banner, Button, Field, NumberStepper, Spinner, TextInput } from '../components/ui'
+import { INVESTIGATOR_KEY } from '../create/model'
 
-type Message =
-  | { id: number; role: 'kp'; content: string }
-  | { id: number; role: 'player'; content: string }
-  | { id: number; role: 'roll'; roll: RollResult }
-  | { id: number; role: 'pending_roll'; pending: PendingRoll }
-  | { id: number; role: 'san'; san: SanEvent }
-  | { id: number; role: 'combat'; combat: CombatEvent }
+type Kind = 'skill' | 'melee' | 'shot' | 'maneuver' | 'first_aid' | 'medicine' | 'sanity' | 'insight' | 'talk'
 
-/** 剥掉 KP 回复里的系统标记与残留标签行（与后端 parse_markers 对齐）。 */
-const stripMarkers = (text: string) =>
-  text
-    .replace(/\[\[[^\]]*\]\]\s*/g, '')
-    .replace(/\[\[[^\]]*$/, '')
-    .replace(/^[ \t]*(?:系统指令|系统标记|系统提示|指令|标记)[ \t]*[:：]?[ \t]*$/gm, '')
-    .replace(/\n{3,}/g, '\n\n')
-    .trim()
+type RuleRef = { heading?: string; chapter?: string; excerpt?: string }
 
-const PLAYER_STATUS: Record<string, string> = { dead: '已倒下', dying: '濒死', unconscious: '昏迷' }
+type LogItem =
+  | { id: string; type: 'narration'; text: string; refs: RuleRef[] }
+  | { id: string; type: 'roll'; data: Record<string, unknown> }
+  | { id: string; type: 'vitals'; data: Record<string, unknown> }
+  | { id: string; type: 'pending'; data: Record<string, unknown>; payload: ActPayload }
 
-function checkTitle(skill: string, kind?: string) {
-  if (kind === 'san') return '理智检定'
-  if (kind === 'dodge') return '闪避检定'
-  if (kind === 'flee') return '脱离检定'
-  if (kind === 'first_aid') return '急救检定'
-  return `${skill}检定`
+type Person = {
+  id: string
+  hp: number
+  max_hp: number
+  dex: number
+  con: number
+  fight: number
+  dodge: number
+  shoot: number
+  first_aid: number
+  medicine: number
+  damage: string
+  build: number
+  auto: boolean
 }
 
-/** COC7 八项属性的固定展示顺序（MySQL 的 JSON 列不保证键顺序）。 */
-const ATTR_ORDER = ['力量', '体质', '体型', '敏捷', '外貌', '智力', '意志', '教育']
+const KINDS: Array<{ id: Kind; label: string }> = [
+  { id: 'skill', label: '技能' },
+  { id: 'melee', label: '近战' },
+  { id: 'maneuver', label: '战技' },
+  { id: 'shot', label: '射击' },
+  { id: 'first_aid', label: '急救' },
+  { id: 'medicine', label: '医学' },
+  { id: 'sanity', label: '理智' },
+  { id: 'insight', label: '智力' },
+  { id: 'talk', label: '交谈' },
+]
 
-function CharacterCard({
-  character,
-  gameStatus,
-}: {
-  character: CharacterData
-  gameStatus: GameStatus | null
-}) {
-  const insanity = gameStatus?.insanity
-  const insane = Boolean(insanity && (insanity.remaining ?? 0) > 0)
-  return (
-    <div className="panel char-card">
-      <div className="char-head">
-        <div className="char-avatar">{character.name.charAt(0)}</div>
-        <div>
-          <div className="char-name title-serif">{character.name}</div>
-          <div className="char-occupation">{character.occupation || '调查员'}</div>
-        </div>
-      </div>
-
-      {insane && (
-        <div className="char-insanity">
-          <div className="char-insanity-title">
-            临时疯狂 · 剩余 {insanity?.remaining}/{insanity?.total} 轮
-          </div>
-          <p className="char-insanity-symptom">{insanity?.symptom}</p>
-        </div>
-      )}
-      {gameStatus?.indefinite_insanity && (
-        <div className="char-insanity indefinite">不定性疯狂（需治疗）</div>
-      )}
-      {gameStatus?.dying && <div className="char-insanity dying">濒死 · 需要急救</div>}
-
-      <div className="char-stats">
-        <StatBar label="HP 生命" cur={character.hp} max={character.hp_max} tone="hp" />
-        <StatBar label="SAN 理智" cur={character.san} max={character.san_max} tone="san" />
-        <StatBar label="MP 魔法" cur={character.mp} max={character.mp_max} tone="mp" />
-      </div>
-
-      <div className="char-section">属性</div>
-      <div className="attr-grid">
-        {ATTR_ORDER.filter((name) => name in character.attrs).map((name) => (
-          <div className="attr" key={name}>
-            <span className="attr-name">{name}</span>
-            <span className="attr-value">{character.attrs[name]}</span>
-          </div>
-        ))}
-      </div>
-
-      <div className="char-section">常用技能</div>
-      <div className="skill-list">
-        {Object.entries(character.skills)
-          .sort((a, b) => Number(b[1]) - Number(a[1]))
-          .map(([name, value]) => (
-            <div className="skill-row" key={name}>
-              <span className="skill-name">{name}</span>
-              <span className="skill-value">{value}</span>
-            </div>
-          ))}
-      </div>
-
-      <p className="char-note">角色卡已存入档案库（MySQL）</p>
-    </div>
-  )
+let logSequence = 0
+function logId(): string {
+  logSequence += 1
+  return `log-${logSequence}`
 }
 
-/** 理智事件卡：检定、损失、SAN 变化与疯狂判定。 */
-function SanCard({ event }: { event: SanEvent }) {
-  const extra = event.logs?.slice(1) ?? []
-  return (
-    <div className="msg msg-san rise">
-      <div className="san-card">
-        <div className="san-head">
-          <span className="san-title">理智检定 · {event.spec}</span>
-          <span className={`san-loss${event.loss > 0 ? ' bad' : ''}`}>-{event.loss} SAN</span>
-          {event.bout?.success && (
-            <span className="san-tag">
-              临时疯狂 {event.bout.rounds} 轮
-              {event.bout.symptom ? ` · ${event.bout.symptom}` : ''}
-            </span>
-          )}
-          {event.daily?.indefinite && <span className="san-tag">不定性疯狂</span>}
-        </div>
-        <div className="san-nums">
-          出目 <b>{event.roll}</b> / {event.target} · {event.degree} ／ SAN{' '}
-          <b>{event.san_before}</b> → <b>{event.san_after}</b>
-        </div>
-        {extra.length > 0 && (
-          <ul className="san-log">
-            {extra.map((line, i) => (
-              <li key={i}>{line}</li>
-            ))}
-          </ul>
-        )}
-      </div>
-    </div>
-  )
-}
+const ZERO_DB = { dice: 0, sides: 0, flat: 0, build: 0 }
 
-/** 战斗轮结算卡：敌人血条 + 本回合日志。 */
-function CombatCard({ event }: { event: CombatEvent }) {
-  const dyingRound = event.kind === 'dying' || event.player.status === 'dying'
-  const title = dyingRound
-    ? event.player.status === 'ok'
-      ? '急救 · 伤势稳定'
-      : '濒死结算'
-    : `战斗 · 第 ${event.round} 轮`
-  return (
-    <div className="msg msg-combat rise">
-      <div className="combat-card">
-        <div className="combat-head">
-          <span className="combat-title">{title}</span>
-          {event.player.status !== 'ok' && (
-            <span className="combat-tag">{PLAYER_STATUS[event.player.status] ?? event.player.status}</span>
-          )}
-          <span className="combat-hp">
-            你 <b>{event.player.hp}</b>/{event.player.hp_max}
-          </span>
-        </div>
-        {!dyingRound && event.enemies.length > 0 && (
-          <div className="combat-enemies">
-            {event.enemies.map((e) => {
-              const pct =
-                e.hp != null && e.hp_max
-                  ? Math.max(0, Math.round((Math.max(0, e.hp) / e.hp_max) * 100))
-                  : 0
-              return (
-                <div className="enemy-row" key={e.name}>
-                  <span className="enemy-name">{e.name}</span>
-                  <span className="enemy-bar">
-                    <i
-                      className={e.status === 'alive' ? '' : 'down'}
-                      style={{ width: `${e.status === 'alive' ? pct : 0}%` }}
-                    />
-                  </span>
-                  <span className="enemy-hp">
-                    {Math.max(0, e.hp ?? 0)}/{e.hp_max ?? '?'}
-                  </span>
-                </div>
-              )
-            })}
-          </div>
-        )}
-        <ul className="combat-log">
-          {event.log.map((line, i) => (
-            <li key={i}>{line}</li>
-          ))}
-        </ul>
-      </div>
-    </div>
-  )
+function freshPerson(id: string, auto: boolean): Person {
+  return {
+    id,
+    hp: 12,
+    max_hp: 12,
+    dex: 50,
+    con: 50,
+    fight: 40,
+    dodge: 25,
+    shoot: 40,
+    first_aid: 30,
+    medicine: 1,
+    damage: '1D3',
+    build: 0,
+    auto,
+  }
 }
 
 export default function Game() {
-  const { sessionId } = useParams()
-  const [messages, setMessages] = useState<Message[]>([])
-  const [character, setCharacter] = useState<CharacterData>(DEFAULT_CHARACTER)
-  const [gameStatus, setGameStatus] = useState<GameStatus | null>(null)
-  const [meta, setMeta] = useState({ title: '迷雾中的灯塔', chapter: '' })
-  const [input, setInput] = useState('')
+  const [params] = useSearchParams()
+  const requestedSession = params.get('session')
+  const [sessionId, setSessionId] = useState<string | null>(null)
+  const [scenarioId, setScenarioId] = useState<string | null>(null)
+  const [scenarioTitle, setScenarioTitle] = useState('')
+  const [scenarioMissing, setScenarioMissing] = useState(false)
+  const [sessionName, setSessionName] = useState('')
+  const [notes, setNotes] = useState('')
+  const [kind, setKind] = useState<Kind>('skill')
+  const [difficulty, setDifficulty] = useState('常规')
+  const [skillValue, setSkillValue] = useState(55)
+  const [talk, setTalk] = useState('我向门内看了一眼。')
+  const [response, setResponse] = useState('反击')
+  const [effect, setEffect] = useState('缴械')
+  const [defenderEffect, setDefenderEffect] = useState('击倒')
+  const [bonusDice, setBonusDice] = useState(0)
+  const [penaltyDice, setPenaltyDice] = useState(0)
+  const [sanityNow, setSanityNow] = useState(45)
+  const [successLoss, setSuccessLoss] = useState('0')
+  const [failureLoss, setFailureLoss] = useState('1D6')
+  const [intelligence, setIntelligence] = useState(50)
+  const [player, setPlayer] = useState<Person>(() => freshPerson('调查员', false))
+  const [other, setOther] = useState<Person>(() => freshPerson('对方', true))
+  const [playerBonus, setPlayerBonus] = useState(ZERO_DB)
+  const [llm, setLlm] = useState(false)
   const [busy, setBusy] = useState(false)
-  const [loading, setLoading] = useState(true)
   const [error, setError] = useState('')
-  const [pendingRoll, setPendingRoll] = useState<PendingRoll | null>(null)
-  // 本地新增消息的临时 id：用时间戳保证大于库里的自增 id，避免 key 冲突
-  const nextId = useRef(Date.now())
-  const scrollRef = useRef<HTMLDivElement>(null)
+  const [log, setLog] = useState<LogItem[]>([])
+  const [prefillNote, setPrefillNote] = useState('')
+  const lock = useRef(false)
 
-  // 载入存档：历史消息 + 角色卡
+  const waiting = useMemo(() => log.some((item) => item.type === 'pending'), [log])
+
   useEffect(() => {
-    if (!sessionId) return
-    let alive = true
-    setLoading(true)
-    getSession(sessionId)
-      .then((detail) => {
-        if (!alive) return
-        const pending = detail.game_status?.pending_roll
-        const loaded: Message[] = detail.messages.map((m): Message => {
-          if (m.role === 'roll' && m.roll) return { id: m.id, role: 'roll', roll: m.roll as RollResult }
-          if (m.role === 'san' && m.roll) return { id: m.id, role: 'san', san: m.roll as SanEvent }
-          if (m.role === 'combat' && m.roll)
-            return { id: m.id, role: 'combat', combat: m.roll as CombatEvent }
-          if (m.role === 'player') return { id: m.id, role: 'player', content: m.content }
-          return { id: m.id, role: 'kp', content: m.content }
-        })
-        if (pending?.skill) {
-          setPendingRoll(pending)
-          loaded.push({ id: nextId.current++, role: 'pending_roll', pending })
-        } else {
-          setPendingRoll(null)
-        }
-        setMessages(loaded)
-        if (detail.character) setCharacter(detail.character)
-        if (detail.game_status?.status) setGameStatus(detail.game_status.status)
-        setMeta({ title: detail.title, chapter: detail.chapter })
+    if (!requestedSession) return
+    let cancelled = false
+    getSession(requestedSession)
+      .then((session) => {
+        if (!cancelled) applyLoaded(session)
       })
-      .catch((e: Error) => {
-        if (alive) setError(`读取存档失败：${e.message}`)
-      })
-      .finally(() => {
-        if (alive) setLoading(false)
+      .catch((err: unknown) => {
+        if (!cancelled) setError(err instanceof Error ? err.message : '会话读取失败')
       })
     return () => {
-      alive = false
+      cancelled = true
     }
-  }, [sessionId])
+  }, [requestedSession])
 
   useEffect(() => {
-    scrollRef.current?.scrollTo({ top: scrollRef.current.scrollHeight, behavior: 'smooth' })
-  }, [messages, busy])
+    if (!scenarioId) {
+      setScenarioTitle('')
+      setScenarioMissing(false)
+      return
+    }
+    let cancelled = false
+    getScenario(scenarioId)
+      .then((scenario) => {
+        if (cancelled) return
+        setScenarioTitle(scenario.title)
+        setScenarioMissing(false)
+      })
+      .catch(() => {
+        if (cancelled) return
+        setScenarioTitle('')
+        setScenarioMissing(true)
+      })
+    return () => {
+      cancelled = true
+    }
+  }, [scenarioId])
 
-  const applyVitals = useCallback((v: Vitals) => {
-    setCharacter((c) => ({
-      ...c,
-      hp: v.hp,
-      hp_max: v.hp_max ?? c.hp_max,
-      san: v.san,
-      san_max: v.san_max ?? c.san_max,
-      mp: v.mp,
-      mp_max: v.mp_max ?? c.mp_max,
+  function applyLoaded(session: GameSession) {
+    const sheet = session.investigator
+    setSessionId(session.id)
+    setScenarioId(session.scenario_id)
+    setSessionName(session.name)
+    setNotes(session.notes || '')
+    setSanityNow(sheet.san)
+    if (typeof sheet.stats.INT === 'number') setIntelligence(sheet.stats.INT)
+    setPlayer((current) => ({
+      ...current,
+      id: sheet.id || sheet.name || current.id,
+      hp: sheet.hp,
+      max_hp: sheet.max_hp,
+      dex: typeof sheet.stats.DEX === 'number' ? sheet.stats.DEX : current.dex,
+      con: typeof sheet.stats.CON === 'number' ? sheet.stats.CON : current.con,
+      fight: skillOf(sheet.skills ?? [], '格斗') ?? current.fight,
+      dodge: skillOf(sheet.skills ?? [], '闪避') ?? current.dodge,
+      shoot: skillOf(sheet.skills ?? [], '射击') ?? current.shoot,
+      first_aid: skillOf(sheet.skills ?? [], '急救') ?? current.first_aid,
+      medicine: skillOf(sheet.skills ?? [], '医学') ?? current.medicine,
     }))
-  }, [])
-
-  const send = useCallback(async () => {
-    const text = input.trim()
-    if (!text || busy || !sessionId || pendingRoll) return
-    setInput('')
-    setBusy(true)
-
-    const kpId = nextId.current++
-    setMessages((m) => [
-      ...m.filter((x) => x.role !== 'pending_roll'),
-      { id: nextId.current++, role: 'player', content: text },
-      { id: kpId, role: 'kp', content: '' },
-    ])
-
-    const insertBeforeKp = (list: Message[], card: Message): Message[] => {
-      const idx = list.findIndex((x) => x.id === kpId)
-      return idx < 0 ? [...list, card] : [...list.slice(0, idx), card, ...list.slice(idx)]
+    const library = skillOf(sheet.skills ?? [], '图书馆使用')
+    if (typeof library === 'number') setSkillValue(library)
+    const bonus = (sheet.derived as { damage_bonus?: unknown } | undefined)?.damage_bonus
+    if (bonus && typeof bonus === 'object') {
+      const record = bonus as { dice?: unknown; sides?: unknown; flat?: unknown; build?: unknown }
+      if (Number.isInteger(record.dice) && Number.isInteger(record.sides) && Number.isInteger(record.flat)) {
+        setPlayerBonus({
+          dice: record.dice as number,
+          sides: record.sides as number,
+          flat: record.flat as number,
+          build: Number.isInteger(record.build) ? (record.build as number) : 0,
+        })
+      }
     }
+    setPrefillNote(
+      session.pending_roll
+        ? `已加载「${session.name}」。上次停在待掷，请重新提交同一行动，再点掷骰。`
+        : `已加载「${session.name}」。生命和技能来自会话，不是在页面上现算的。`,
+    )
+  }
 
+  function syncFromEvents(events: GameEvent[]) {
+    for (const event of events) {
+      if (event.event !== 'vitals') continue
+      const people = event.data.people
+      if (Array.isArray(people)) {
+        setPlayer((current) => {
+          const match = people.find((person) => {
+            if (!person || typeof person !== 'object') return false
+            return (person as { id?: unknown }).id === current.id
+          }) as { hp?: unknown } | undefined
+          if (!match || typeof match.hp !== 'number') return current
+          return { ...current, hp: match.hp }
+        })
+      }
+      if (typeof event.data.san === 'number') setSanityNow(event.data.san)
+    }
+  }
+
+  async function saveNotes() {
+    if (!sessionId) {
+      setError('还没有打开会话。请从大厅加载，或在建卡确认页保存。')
+      return
+    }
+    setBusy(true)
+    setError('')
     try {
-      await gameTurnStream(text, sessionId, {
-        onPendingRoll: (pending) => {
-          setPendingRoll(pending)
-          setMessages((m) => {
-            if (m.some((x) => x.role === 'pending_roll')) {
-              return m.map((x) => (x.role === 'pending_roll' ? { ...x, pending } : x))
-            }
-            return [...m, { id: nextId.current++, role: 'pending_roll', pending }]
-          })
-        },
-        onRoll: (roll) =>
-          setMessages((m) => insertBeforeKp(m, { id: nextId.current++, role: 'roll', roll })),
-        onCombat: (combat) =>
-          setMessages((m) => insertBeforeKp(m, { id: nextId.current++, role: 'combat', combat })),
-        onSan: (san) =>
-          setMessages((m) => insertBeforeKp(m, { id: nextId.current++, role: 'san', san })),
-        onVitals: applyVitals,
-        onStatus: (status) => setGameStatus(status),
-        onDone: (payload) => {
-          if (payload.awaiting_roll && payload.pending_roll) {
-            setPendingRoll(payload.pending_roll)
-            setMessages((m) => {
-              const withKp = m.map((x) =>
-                x.id === kpId && x.role === 'kp' && payload.kp_reply
-                  ? { ...x, content: payload.kp_reply }
-                  : x,
-              )
-              if (withKp.some((x) => x.role === 'pending_roll')) return withKp
-              return [
-                ...withKp,
-                { id: nextId.current++, role: 'pending_roll', pending: payload.pending_roll as PendingRoll },
-              ]
-            })
-            return
-          }
-          setMessages((m) =>
-            m.map((x) =>
-              x.id === kpId && x.role === 'kp' && payload.kp_reply
-                ? { ...x, content: payload.kp_reply }
-                : x,
-            ),
-          )
-        },
-        onDelta: (piece) =>
-          setMessages((m) =>
-            m.map((x) =>
-              x.id === kpId && x.role === 'kp' ? { ...x, content: x.content + piece } : x,
-            ),
-          ),
-        onError: (msg) =>
-          setMessages((m) =>
-            m.map((x) => (x.id === kpId && x.role === 'kp' ? { ...x, content: `（${msg}）` } : x)),
-          ),
-      })
-    } catch (e) {
-      const msg = (e as Error).message
-      setMessages((m) =>
-        m.map((x) =>
-          x.id === kpId && x.role === 'kp'
-            ? {
-                ...x,
-                content: msg.includes('不存在') || msg.includes('销毁')
-                  ? `（这份档案已不存在：${msg}。请返回大厅重新开局。）`
-                  : `（与守秘人的联系中断了：${msg}）`,
-              }
-            : x,
-        ),
-      )
-      if (msg.includes('不存在') || msg.includes('销毁')) setError(msg)
+      const saved = await updateSession(sessionId, { name: sessionName.trim() || '未名会话', notes })
+      setSessionName(saved.name)
+      setPrefillNote(`已保存备注。生命仍是 ${saved.investigator.hp}，这个按钮不会加血。`)
+    } catch (err: unknown) {
+      setError(err instanceof Error ? err.message : '保存失败')
     } finally {
       setBusy(false)
     }
-  }, [input, busy, sessionId, pendingRoll, applyVitals])
+  }
 
-  const confirmRoll = useCallback(async () => {
-    if (!sessionId || busy || !pendingRoll) return
-    setBusy(true)
-
-    const kpId = nextId.current++
-    setMessages((m) => [...m, { id: kpId, role: 'kp', content: '' }])
-
-    const insertBeforeKp = (list: Message[], card: Message): Message[] => {
-      const idx = list.findIndex((x) => x.id === kpId)
-      return idx < 0 ? [...list, card] : [...list.slice(0, idx), card, ...list.slice(idx)]
+  function payloadFor(click: boolean, extra: Partial<ActPayload> = {}): ActPayload {
+    const base: ActPayload = { kind, click, llm, ...extra }
+    if (sessionId) base.session_id = sessionId
+    if (kind === 'skill') return { ...base, value: skillValue, difficulty, bonus_dice: bonusDice, penalty_dice: penaltyDice }
+    if (kind === 'talk') return { ...base, text: talk }
+    if (kind === 'sanity') return { ...base, current: sanityNow, success: successLoss, failure: failureLoss }
+    if (kind === 'insight') return { ...base, intelligence }
+    const answer = kind === 'maneuver' ? response : response === '战技' ? '反击' : response
+    if (kind === 'maneuver') {
+      return {
+        ...base,
+        attacker: combatant(player, playerBonus),
+        defender: combatant(other),
+        response: answer,
+        effect,
+        defender_effect: answer === '战技' ? defenderEffect : undefined,
+        bonus_dice: bonusDice,
+        penalty_dice: penaltyDice,
+      }
     }
+    if (kind === 'melee') return { ...base, attacker: combatant(player, playerBonus), defender: combatant(other), response: answer }
+    if (kind === 'shot') {
+      return { ...base, attacker: combatant(player, playerBonus), target: combatant(other), difficulty, bonus_dice: bonusDice, penalty_dice: penaltyDice }
+    }
+    return { ...base, actor: combatant(player, playerBonus), target: combatant(other) }
+  }
 
+  async function send(payload: ActPayload, pendingId?: string) {
+    if (lock.current) return
+    lock.current = true
+    setError('')
+    setBusy(true)
     try {
-      await gameRollStream(sessionId, {
-        onPendingRoll: (pending) => {
-          setPendingRoll(pending)
-          setMessages((m) => {
-            const rest = m.filter((x) => x.role !== 'pending_roll')
-            return [...rest, { id: nextId.current++, role: 'pending_roll', pending }]
-          })
-        },
-        onRoll: (roll) => {
-          setMessages((m) => {
-            const withoutPending = m.filter((x) => x.role !== 'pending_roll')
-            return insertBeforeKp(withoutPending, { id: nextId.current++, role: 'roll', roll })
-          })
-        },
-        onCombat: (combat) =>
-          setMessages((m) => insertBeforeKp(m, { id: nextId.current++, role: 'combat', combat })),
-        onSan: (san) =>
-          setMessages((m) => insertBeforeKp(m, { id: nextId.current++, role: 'san', san })),
-        onVitals: applyVitals,
-        onStatus: (status) => setGameStatus(status),
-        onDone: (payload) => {
-          if (payload.awaiting_roll && payload.pending_roll) {
-            setPendingRoll(payload.pending_roll)
-            setMessages((m) => {
-              const withKp = m.map((x) =>
-                x.id === kpId && x.role === 'kp'
-                  ? payload.kp_reply
-                    ? { ...x, content: payload.kp_reply }
-                    : x
-                  : x,
-              )
-              const cleaned = payload.kp_reply
-                ? withKp
-                : withKp.filter((x) => !(x.id === kpId && x.role === 'kp' && !x.content))
-              if (cleaned.some((x) => x.role === 'pending_roll')) return cleaned
-              return [
-                ...cleaned,
-                { id: nextId.current++, role: 'pending_roll', pending: payload.pending_roll as PendingRoll },
-              ]
-            })
-            return
-          }
-          setPendingRoll(null)
-          setMessages((m) => {
-            const mapped = m
-              .filter((x) => x.role !== 'pending_roll')
-              .map((x) =>
-                x.id === kpId && x.role === 'kp' && payload.kp_reply
-                  ? { ...x, content: payload.kp_reply }
-                  : x,
-              )
-            if (payload.kp_reply) return mapped
-            return mapped.filter((x) => !(x.id === kpId && x.role === 'kp' && !x.content))
-          })
-        },
-        onDelta: (piece) =>
-          setMessages((m) =>
-            m.map((x) =>
-              x.id === kpId && x.role === 'kp' ? { ...x, content: x.content + piece } : x,
-            ),
-          ),
-        onError: (msg) =>
-          setMessages((m) =>
-            m.map((x) => (x.id === kpId && x.role === 'kp' ? { ...x, content: `（${msg}）` } : x)),
-          ),
+      const events = await act(payload)
+      syncFromEvents(events)
+      setLog((current) => {
+        const kept = pendingId ? current.filter((item) => item.id !== pendingId) : current
+        return [...kept, ...eventsToLog(events, payload)]
       })
-    } catch (e) {
-      const msg = (e as Error).message
-      setMessages((m) =>
-        m.map((x) =>
-          x.id === kpId && x.role === 'kp' ? { ...x, content: `（掷骰未能送达：${msg}）` } : x,
-        ),
-      )
+    } catch (err: unknown) {
+      setError(err instanceof Error ? err.message : '行动失败')
     } finally {
+      lock.current = false
       setBusy(false)
     }
-  }, [sessionId, busy, pendingRoll, applyVitals])
+  }
 
-  const onKeyDown = (e: React.KeyboardEvent<HTMLTextAreaElement>) => {
-    if (pendingRoll) return
-    if (e.key === 'Enter' && !e.shiftKey && !e.nativeEvent.isComposing) {
-      e.preventDefault()
-      void send()
+  function prefill() {
+    const raw = sessionStorage.getItem(INVESTIGATOR_KEY)
+    if (!raw) {
+      setPrefillNote('本机没有建卡摘要。')
+      return
+    }
+    try {
+      const draft = JSON.parse(raw) as {
+        name?: string
+        stats?: Record<string, number>
+        derived?: { hp?: number; sanity?: number; damage_bonus?: typeof ZERO_DB } | null
+        sheet?: { skills?: Array<{ name: string; label: string; total: number }> } | null
+      }
+      const skillTotal = (name: string) => draft.sheet?.skills?.find((item) => item.name === name)?.total
+      setPlayer((current) => ({
+        ...current,
+        id: draft.name || current.id,
+        hp: draft.derived?.hp ?? current.hp,
+        max_hp: draft.derived?.hp ?? current.max_hp,
+        dex: draft.stats?.DEX ?? current.dex,
+        con: draft.stats?.CON ?? current.con,
+        fight: skillTotal('格斗') ?? current.fight,
+        dodge: skillTotal('闪避') ?? current.dodge,
+        shoot: skillTotal('射击') ?? current.shoot,
+        first_aid: skillTotal('急救') ?? current.first_aid,
+        medicine: skillTotal('医学') ?? current.medicine,
+      }))
+      if (typeof draft.derived?.sanity === 'number') setSanityNow(draft.derived.sanity)
+      const bonus = draft.derived?.damage_bonus
+      if (bonus && Number.isInteger(bonus.dice) && Number.isInteger(bonus.sides) && Number.isInteger(bonus.flat)) {
+        setPlayerBonus({ dice: bonus.dice, sides: bonus.sides, flat: bonus.flat, build: bonus.build ?? 0 })
+      }
+      if (typeof draft.stats?.INT === 'number') setIntelligence(draft.stats.INT)
+      const library = draft.sheet?.skills?.find((item) => item.name === '图书馆使用')
+      if (library) setSkillValue(library.total)
+      setPrefillNote(`已带入 ${draft.name ?? '调查员'} 的摘要。技能值取引擎算过的总值，没有在这里重算。`)
+    } catch {
+      setPrefillNote('建卡摘要无法读取。')
     }
   }
 
   return (
-    <div className="game">
-      <header className="game-top">
-        <Link className="back-link" to="/">
-          ← 返回大厅
-        </Link>
-        <div>
-          <h1 className="title-serif game-title">{meta.title}</h1>
-          <p className="game-meta">{meta.chapter || '序章'}</p>
-        </div>
-        <span className="badge">
-          <span className={`dot${error ? ' fail' : ' ok'}`} />
-          {error ? '连接异常' : '守秘人在线'}
-        </span>
+    <div className="stack">
+      <header className="page-head">
+        <p className="kicker">跑团</p>
+        <h1>行动与掷骰</h1>
+        <p className="lede">
+          先提交行动。若需要你的骰，页面会停住；只有按下「掷骰」才会请引擎掷 d100。叙事只用接口返回的文字。
+          <Link to="/rules"> 查规则</Link>
+        </p>
       </header>
-
-      <div className="game-body">
-        <main className="game-main">
-          <div className="chat" ref={scrollRef}>
-            {loading && <p className="lobby-hint">正在翻开泛黄的档案……</p>}
-            {!loading && messages.length === 0 && (
-              <div className="msg msg-kp rise">
-                <div className="kp-tag">KP</div>
-                <div className="bubble">{WELCOME_TEXT}</div>
-              </div>
-            )}
-            {messages.map((m) => {
-              if (m.role === 'roll') {
-                return (
-                  <div key={m.id} className="msg msg-roll rise">
-                    <div className="roll-card">
-                      <Dice value={m.roll.roll} />
-                      <div>
-                        <div className="roll-head">
-                          <span className="roll-title">{checkTitle(m.roll.skill_name, m.roll.kind)}</span>
-                          <span className={`roll-degree ${m.roll.success ? 'win' : 'lose'}`}>
-                            {m.roll.degree}
-                          </span>
-                        </div>
-                        <div className="roll-nums">
-                          出目 <b>{m.roll.roll}</b> ／ 目标 <b>{m.roll.target}</b>
-                        </div>
-                      </div>
-                    </div>
-                  </div>
-                )
-              }
-              if (m.role === 'pending_roll') {
-                return (
-                  <div key={m.id} className="msg msg-roll rise">
-                    <div className="roll-card pending">
-                      <Dice pending />
-                      <div>
-                        <div className="roll-head">
-                          <span className="roll-title">{checkTitle(m.pending.skill, m.pending.kind)}</span>
-                        </div>
-                        <div className="roll-nums">
-                          目标 <b>{m.pending.target}</b> ／ 骰子尚未落下
-                        </div>
-                        <div className="roll-actions">
-                          <button
-                            className="btn btn-primary"
-                            onClick={() => void confirmRoll()}
-                            disabled={busy}
-                          >
-                            {busy ? '掷骰中…' : '掷骰 1D100'}
-                          </button>
-                        </div>
-                      </div>
-                    </div>
-                  </div>
-                )
-              }
-              if (m.role === 'san') return <SanCard key={m.id} event={m.san} />
-              if (m.role === 'combat') return <CombatCard key={m.id} event={m.combat} />
-              if (m.role === 'player') {
-                return (
-                  <div key={m.id} className="msg msg-player rise">
-                    <div className="player-bubble">{m.content}</div>
-                  </div>
-                )
-              }
-              const text = stripMarkers(m.content)
-              return (
-                <div key={m.id} className="msg msg-kp rise">
-                  <div className="kp-tag">KP</div>
-                  <div className="bubble">
-                    {text || (busy ? <span className="dots">KP 正在落笔…</span> : '')}
-                  </div>
-                </div>
-              )
-            })}
+      <section className="card stack">
+        <div className="spread">
+          <h2>{sessionId ? sessionName || '当前会话' : '未加载会话'}</h2>
+          <div className="row">
+            <Button tone="secondary" disabled={!sessionId || !scenarioId || busy || waiting} onClick={() => void send({ kind: 'talk', opening: true, llm: false, session_id: sessionId ?? undefined })}>
+              读开场
+            </Button>
+            <Button tone="secondary" disabled={!sessionId || busy} onClick={() => void saveNotes()}>
+              保存备注
+            </Button>
           </div>
-
-          <footer className="composer">
-            <textarea
-              className="textarea"
-              value={input}
-              onChange={(e) => setInput(e.target.value)}
-              onKeyDown={onKeyDown}
-              disabled={Boolean(pendingRoll) || busy}
-              placeholder={
-                pendingRoll
-                  ? `请先进行「${pendingRoll.skill}」检定（目标 ${pendingRoll.target}）`
-                  : gameStatus?.insanity && (gameStatus.insanity.remaining ?? 0) > 0
-                    ? '你正处于临时疯狂……只能做出本能反应（逃跑 / 攻击 / 嘶吼）'
-                    : gameStatus?.dying
-                      ? '你濒死了……尝试急救，或听天由命'
-                      : '描述你的行动……（试试：侦查房门、聆听走廊的动静、开枪）'
-              }
-            />
-            {pendingRoll ? (
-              <button
-                className="btn btn-primary"
-                onClick={() => void confirmRoll()}
-                disabled={busy}
-              >
-                {busy ? '掷骰中…' : '掷骰'}
+        </div>
+        <div className="form-grid">
+          <Field label="名称">
+            <TextInput aria-label="会话名称" value={sessionName} onChange={(event) => setSessionName(event.target.value)} disabled={!sessionId} />
+          </Field>
+          <Field label="备注" hint="只记文字。生命、理智和技能点不会从这里改。">
+            <TextInput aria-label="备注" value={notes} onChange={(event) => setNotes(event.target.value)} disabled={!sessionId} />
+          </Field>
+        </div>
+        <p className="quiet">
+          {scenarioTitle ? `当前剧本：${scenarioTitle}。开场文字来自剧本，不代替检定。` : ''}
+          {scenarioMissing ? '会话里记录的剧本已经不在目录中。' : ''}
+          {!scenarioTitle && !scenarioMissing ? '未选择剧本，仍可直接行动。' : ''}
+          {sessionId
+            ? ' 提交行动时会带上这个会话。待掷和结算后的生命、理智由规则结果写回。'
+            : ' 从大厅加载会话后，这里会带入调查员。没有登录。'}
+        </p>
+      </section>
+      {error ? <Banner tone="error">{error}</Banner> : null}
+      {prefillNote ? <Banner tone="ok">{prefillNote}</Banner> : null}
+      <div className="grid-2">
+        <section className="card stack">
+          <div className="spread">
+            <h2>行动</h2>
+            {busy ? <Spinner label="等待接口" /> : null}
+          </div>
+          <div className="badges">
+            {KINDS.map((item) => (
+              <button key={item.id} type="button" className="badge" aria-pressed={kind === item.id} onClick={() => setKind(item.id)}>
+                {item.label}
               </button>
-            ) : (
-              <button
-                className="btn btn-primary"
-                onClick={() => void send()}
-                disabled={busy || !input.trim()}
-              >
-                行动
-              </button>
-            )}
-          </footer>
-        </main>
-
-        <aside className="game-side">
-          <CharacterCard character={character} gameStatus={gameStatus} />
-        </aside>
+            ))}
+          </div>
+          {kind === 'skill' || kind === 'shot' || kind === 'maneuver' ? (
+            <div className="form-grid">
+              <Field label="奖励骰" hint="与惩罚骰一对一抵消。通常不超过两枚。">
+                <NumberStepper label="奖励骰" value={bonusDice} max={2} onChange={setBonusDice} />
+              </Field>
+              <Field label="惩罚骰" hint="体格带来的战技惩罚由服务端另计。">
+                <NumberStepper label="惩罚骰" value={penaltyDice} max={2} onChange={setPenaltyDice} />
+              </Field>
+            </div>
+          ) : null}
+          {kind === 'skill' ? (
+            <div className="form-grid">
+              <Field label="技能值" hint="填你角色卡上的总值，成败由引擎判定。">
+                <NumberStepper label="技能值" value={skillValue} max={99} onChange={setSkillValue} />
+              </Field>
+              <Field label="难度">
+                <select className="input" value={difficulty} onChange={(event) => setDifficulty(event.target.value)}>
+                  <option>常规</option>
+                  <option>困难</option>
+                  <option>极难</option>
+                </select>
+              </Field>
+            </div>
+          ) : null}
+          {kind === 'talk' ? (
+            <Field label="说的话">
+              <textarea className="input" value={talk} onChange={(event) => setTalk(event.target.value)} />
+            </Field>
+          ) : null}
+          {kind === 'sanity' ? (
+            <div className="form-grid">
+              <Field label="当前理智">
+                <NumberStepper label="当前理智" value={sanityNow} max={99} onChange={setSanityNow} />
+              </Field>
+              <Field label="成功损失" hint="例如 0 或 1">
+                <TextInput value={successLoss} onChange={(event) => setSuccessLoss(event.target.value)} />
+              </Field>
+              <Field label="失败损失" hint="例如 1D6 或 1D4+1">
+                <TextInput value={failureLoss} onChange={(event) => setFailureLoss(event.target.value)} />
+              </Field>
+            </div>
+          ) : null}
+          {kind === 'insight' ? (
+            <Field label="智力">
+              <NumberStepper label="智力" value={intelligence} max={99} onChange={setIntelligence} />
+            </Field>
+          ) : null}
+          {kind === 'maneuver' ? (
+            <div className="form-grid">
+              <Field label="效果" hint="缴械、击倒、抱摔和拖拽不另造成伤害。">
+                <select className="input" value={effect} onChange={(event) => setEffect(event.target.value)}>
+                  <option>缴械</option>
+                  <option>击倒</option>
+                  <option>抱摔</option>
+                  <option>拖拽</option>
+                </select>
+              </Field>
+              <Field label="对方回应">
+                <select className="input" value={response} onChange={(event) => setResponse(event.target.value)}>
+                  <option>反击</option>
+                  <option>闪避</option>
+                  <option>战技</option>
+                  <option>无</option>
+                </select>
+              </Field>
+              {response === '战技' ? (
+                <Field label="对方的战技" hint="对方若以战技回应，成功时用这个效果，不造成伤害。">
+                  <select className="input" value={defenderEffect} onChange={(event) => setDefenderEffect(event.target.value)}>
+                    <option>缴械</option>
+                    <option>击倒</option>
+                    <option>抱摔</option>
+                    <option>拖拽</option>
+                  </select>
+                </Field>
+              ) : null}
+            </div>
+          ) : null}
+          {kind === 'melee' || kind === 'shot' || kind === 'maneuver' || kind === 'first_aid' || kind === 'medicine' ? (
+            <div className="stack">
+              {kind === 'melee' ? (
+                <Field label="对方回应">
+                  <select className="input" value={response} onChange={(event) => setResponse(event.target.value)}>
+                    <option>反击</option>
+                    <option>闪避</option>
+                    <option>无</option>
+                  </select>
+                </Field>
+              ) : null}
+              {kind === 'shot' ? (
+                <Field label="射击难度">
+                  <select className="input" value={difficulty} onChange={(event) => setDifficulty(event.target.value)}>
+                    <option>常规</option>
+                    <option>困难</option>
+                    <option>极难</option>
+                  </select>
+                </Field>
+              ) : null}
+              <PersonFields title="你" person={player} onChange={setPlayer} />
+              <PersonFields title="对方" person={other} onChange={setOther} allowAuto />
+            </div>
+          ) : null}
+          <label className="check">
+            <input type="checkbox" checked={llm} onChange={(event) => setLlm(event.target.checked)} />
+            调用模型改写叙事（默认关闭）
+          </label>
+          <div className="row">
+            <Button disabled={busy || waiting} onClick={() => void send(payloadFor(false))}>
+              提交行动
+            </Button>
+            <Button tone="secondary" onClick={prefill}>
+              从建卡带入
+            </Button>
+          </div>
+          {waiting ? <p className="quiet">还有一次掷骰没完成，先处理对话里的按钮。</p> : null}
+        </section>
+        <section className="card stack">
+          <h2>记录</h2>
+          {log.length === 0 ? <p className="empty">还没有行动。提交之后，叙事、出目和生命体征会按时间排在这里。</p> : null}
+          <div className="transcript">
+            {log.map((item) => (
+              <LogCard key={item.id} item={item} busy={busy} onRoll={(pending) => void send(rollPayload(pending), pending.id)} />
+            ))}
+          </div>
+        </section>
       </div>
     </div>
   )
+}
+
+function rollPayload(pending: Extract<LogItem, { type: 'pending' }>): ActPayload {
+  const attackerRoll = pending.data.attacker_roll
+  return {
+    ...pending.payload,
+    click: true,
+    ...(typeof attackerRoll === 'number' ? { attacker_roll: attackerRoll } : {}),
+  }
+}
+
+function eventsToLog(events: GameEvent[], payload: ActPayload): LogItem[] {
+  const items: LogItem[] = []
+  for (const event of events) {
+    if (event.event === 'pending_roll') {
+      items.push({ id: logId(), type: 'pending', data: event.data, payload })
+    } else if (event.event === 'roll') {
+      items.push({ id: logId(), type: 'roll', data: event.data })
+    } else if (event.event === 'vitals') {
+      items.push({ id: logId(), type: 'vitals', data: event.data })
+    } else if (event.event === 'narration') {
+      const text = event.data.text
+      if (typeof text === 'string' && text) items.push({ id: logId(), type: 'narration', text, refs: ruleRefs(event.data.refs) })
+    }
+  }
+  return items
+}
+
+function ruleRefs(value: unknown): RuleRef[] {
+  if (!Array.isArray(value)) return []
+  return value
+    .filter((item) => item && typeof item === 'object')
+    .slice(0, 2)
+    .map((item) => {
+      const row = item as Record<string, unknown>
+      return {
+        heading: typeof row.heading === 'string' ? row.heading : undefined,
+        chapter: typeof row.chapter === 'string' ? row.chapter : undefined,
+        excerpt: typeof row.excerpt === 'string' ? row.excerpt : undefined,
+      }
+    })
+}
+
+function RuleRefs({ refs }: { refs: RuleRef[] }) {
+  const shown = refs.filter((ref) => ref.heading || ref.excerpt)
+  if (!shown.length) return null
+  return (
+    <details className="rule-refs">
+      <summary>参考章节</summary>
+      {shown.map((ref, index) => (
+        <p key={`${ref.heading ?? '条文'}-${index}`}>
+          {ref.heading || ref.chapter || '条文'}
+          {ref.excerpt ? `：${ref.excerpt}` : ''}
+        </p>
+      ))}
+    </details>
+  )
+}
+
+function diceNote(data: Record<string, unknown>): string {
+  const net = data.net
+  const kind = data.net_kind
+  const options = Array.isArray(data.options) ? data.options.map((item) => String(item)).join(' / ') : ''
+  const parts: string[] = []
+  if (kind === 'bonus' && typeof net === 'number') parts.push(`净奖励骰 ${net}`)
+  if (kind === 'penalty' && typeof net === 'number') parts.push(`净惩罚骰 ${Math.abs(net)}`)
+  if (kind === 'none' && ((typeof data.bonus_dice === 'number' && data.bonus_dice > 0) || (typeof data.penalty_dice === 'number' && data.penalty_dice > 0))) {
+    parts.push('奖励与惩罚已抵消')
+  }
+  if (options) parts.push(`候选 ${options}`)
+  return parts.join(' · ')
+}
+
+function ManeuverNote({ data }: { data: unknown }) {
+  if (!data || typeof data !== 'object') return null
+  const row = data as { effect?: unknown; applied?: unknown; reason?: unknown; unsupported?: unknown }
+  const unsupported = Array.isArray(row.unsupported) ? row.unsupported.map((item) => String(item)).join('、') : ''
+  return (
+    <p>
+      战技 {String(row.effect ?? '')}
+      {row.applied ? ' 已生效' : ' 未生效'}
+      {typeof row.reason === 'string' && row.reason ? ` · ${row.reason}` : ''}
+      {unsupported ? ` · 尚未做成：${unsupported}` : ''}
+    </p>
+  )
+}
+
+function LogCard({
+  item,
+  busy,
+  onRoll,
+}: {
+  item: LogItem
+  busy: boolean
+  onRoll: (item: Extract<LogItem, { type: 'pending' }>) => void
+}) {
+  if (item.type === 'narration') {
+    return (
+      <article className="bubble bubble-kp">
+        <header>守秘人</header>
+        <p>{item.text}</p>
+        <RuleRefs refs={item.refs} />
+      </article>
+    )
+  }
+  if (item.type === 'roll') {
+    const level = item.data.level
+    return (
+      <article className="bubble bubble-roll">
+        <header>出目</header>
+        <p>
+          {String(item.data.kind ?? '检定')} {String(item.data.roll ?? '')}
+          {typeof level === 'string' ? ` · ${level}` : ' · 等级尚未结算'}
+        </p>
+        {diceNote(item.data) ? <p>{diceNote(item.data)}</p> : null}
+      </article>
+    )
+  }
+  if (item.type === 'vitals') {
+    const people = Array.isArray(item.data.people) ? item.data.people : []
+    return (
+      <article className="bubble bubble-vitals">
+        <header>体征</header>
+        {people.map((person, index) => {
+          const row = person as Record<string, unknown>
+          return (
+            <p key={`${String(row.id)}-${index}`}>
+              {String(row.id ?? '角色')} 生命 {String(row.hp ?? '—')}
+              {row.dying ? ' · 濒死' : ''}
+              {row.unconscious ? ' · 昏迷' : ''}
+              {row.dead ? ' · 死亡' : ''}
+              {row.prone ? ' · 倒地' : ''}
+              {row.disarmed ? ' · 缴械' : ''}
+              {row.restrained ? ' · 被压制' : ''}
+              {row.moved ? ' · 被拖拽' : ''}
+            </p>
+          )
+        })}
+        {typeof item.data.san === 'number' ? <p>理智 {item.data.san}</p> : null}
+        {typeof item.data.loss === 'number' ? <p>本次损失 {item.data.loss}</p> : null}
+        {typeof item.data.damage === 'number' ? <p>伤害 {item.data.damage}</p> : null}
+        <ManeuverNote data={item.data.maneuver} />
+      </article>
+    )
+  }
+  return (
+    <article className="bubble bubble-wait">
+      <header>等待掷骰</header>
+      <p>
+        {String(item.data.kind ?? '检定')}
+        {item.data.value !== undefined ? ` · 目标值 ${String(item.data.value)}` : ''}
+        {typeof item.data.difficulty === 'string' ? ` · ${item.data.difficulty}` : ''}
+        {diceNote(item.data) ? ` · ${diceNote(item.data)}` : ''}
+      </p>
+      <Button roll waiting={!busy} disabled={busy} onClick={() => onRoll(item)}>
+        {busy ? '正在掷' : '掷骰'}
+      </Button>
+    </article>
+  )
+}
+
+function PersonFields({
+  title,
+  person,
+  onChange,
+  allowAuto = false,
+}: {
+  title: string
+  person: Person
+  onChange: (person: Person) => void
+  allowAuto?: boolean
+}) {
+  const set = (patch: Partial<Person>) => onChange({ ...person, ...patch })
+  return (
+    <div className="stack">
+      <h3>{title}</h3>
+      <div className="form-grid">
+        <Field label="名称">
+          <TextInput value={person.id} onChange={(event) => set({ id: event.target.value })} />
+        </Field>
+        <Field label="伤害骰">
+          <TextInput value={person.damage} onChange={(event) => set({ damage: event.target.value })} />
+        </Field>
+        <Field label="生命">
+          <NumberStepper label={`${title}生命`} value={person.hp} onChange={(hp) => set({ hp })} />
+        </Field>
+        <Field label="最大生命">
+          <NumberStepper label={`${title}最大生命`} value={person.max_hp} min={1} onChange={(max_hp) => set({ max_hp })} />
+        </Field>
+        <Field label="敏捷">
+          <NumberStepper label={`${title}敏捷`} value={person.dex} onChange={(dex) => set({ dex })} />
+        </Field>
+        <Field label="体质">
+          <NumberStepper label={`${title}体质`} value={person.con} onChange={(con) => set({ con })} />
+        </Field>
+        <Field label="体格">
+          <NumberStepper label={`${title}体格`} value={person.build} min={-2} max={6} onChange={(build) => set({ build })} />
+        </Field>
+        <Field label="格斗">
+          <NumberStepper label={`${title}格斗`} value={person.fight} onChange={(fight) => set({ fight })} />
+        </Field>
+        <Field label="闪避">
+          <NumberStepper label={`${title}闪避`} value={person.dodge} onChange={(dodge) => set({ dodge })} />
+        </Field>
+        <Field label="射击">
+          <NumberStepper label={`${title}射击`} value={person.shoot} onChange={(shoot) => set({ shoot })} />
+        </Field>
+        <Field label="急救">
+          <NumberStepper label={`${title}急救`} value={person.first_aid} onChange={(first_aid) => set({ first_aid })} />
+        </Field>
+        <Field label="医学">
+          <NumberStepper label={`${title}医学`} value={person.medicine} onChange={(medicine) => set({ medicine })} />
+        </Field>
+      </div>
+      {allowAuto ? (
+        <label className="check">
+          <input type="checkbox" checked={person.auto} onChange={(event) => set({ auto: event.target.checked })} />
+          对方由引擎代掷
+        </label>
+      ) : null}
+    </div>
+  )
+}
+
+function skillOf(skills: object[], name: string): number | undefined {
+  const found = skills.find((skill) => {
+    const row = skill as { label?: unknown; name?: unknown; total?: unknown }
+    const label = String(row.label ?? row.name ?? '')
+    return label === name || label.startsWith(name)
+  }) as { total?: unknown } | undefined
+  return typeof found?.total === 'number' ? found.total : undefined
+}
+
+function combatant(person: Person, bonus: typeof ZERO_DB = ZERO_DB): Record<string, unknown> {
+  return {
+    id: person.id,
+    hp: person.hp,
+    max_hp: person.max_hp,
+    dex: person.dex,
+    con: person.con,
+    fight: person.fight,
+    dodge: person.dodge,
+    shoot: person.shoot,
+    first_aid: person.first_aid,
+    medicine: person.medicine,
+    damage: person.damage,
+    build: person.build,
+    db: bonus,
+    armor: 0,
+    auto: person.auto,
+  }
 }

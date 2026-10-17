@@ -11,8 +11,14 @@ backend/chroma_db/
 # ── 运行时数据（用户上传 / 头像）──
 backend/uploads/
 
+# ── 本地 JSON 会话，勿提交 ──
+backend/data/sessions/
+
 # ── 私有规则资料（正版电子书摘录等，仅本地导库）──
 backend/knowledge/private/
+
+# ── 社群汉化与规则底稿，仅本地，勿提交公开仓库 ──
+资料/
 
 # ── Node ──
 frontend/node_modules/
