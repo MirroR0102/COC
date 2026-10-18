@@ -342,7 +342,7 @@ export default function Game() {
           {!scenarioTitle && !scenarioMissing ? '未选择剧本，仍可直接行动。' : ''}
           {sessionId
             ? ' 提交行动时会带上这个会话。待掷和结算后的生命、理智由规则结果写回。'
-            : ' 从大厅加载会话后，这里会带入调查员。没有登录。'}
+            : ' 从大厅加载会话后，这里会带入调查员。登录后只能打开自己的会话。'}
         </p>
       </section>
       {error ? <Banner tone="error">{error}</Banner> : null}

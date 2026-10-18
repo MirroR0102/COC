@@ -20,10 +20,27 @@ class Settings(BaseSettings):
     openai_base_url: str = "https://api.deepseek.com"
     openai_api_key: str = ""
     openai_model: str = "deepseek-chat"
+    coc_mysql_enabled: bool = False
+    mysql_host: str = "127.0.0.1"
+    mysql_port: int = 3306
+    mysql_user: str = "root"
+    mysql_password: str = ""
+    mysql_db: str = "coc_trpg"
+    coc_chroma_enabled: bool = False
+    chroma_persist_dir: str = ""
 
     @property
     def cors_origin_list(self) -> list[str]:
         return [item.strip() for item in self.cors_origins.split(",") if item.strip()]
+
+    def chroma_path(self) -> Path:
+        raw = self.chroma_persist_dir.strip()
+        if not raw:
+            return BACKEND_DIR / "chroma_db"
+        path = Path(raw)
+        if path.is_absolute():
+            return path
+        return (BACKEND_DIR / path).resolve()
 
 
 @lru_cache

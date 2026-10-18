@@ -4,11 +4,11 @@ import random
 from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel, Field
 
-from app.rules.combat import resolve_first_aid, resolve_maneuver, resolve_melee, resolve_shot, turn_order
+from app.rules.combat import resolve_autofire, resolve_first_aid, resolve_maneuver, resolve_melee, resolve_seek_cover, resolve_shot, turn_order
 from app.rules.creation import derive, roll_characteristics
 from app.rules.dice import roll_bonus_penalty, roll_d100, select_bonus_penalty, skill_check
 from app.rules.occupations import allocate_skills, list_occupations
-from app.rules.sanity import resolve_insanity_insight, resolve_sanity
+from app.rules.sanity import resolve_insanity_insight, resolve_mania_roll, resolve_phobia_roll, resolve_sanity
 
 router = APIRouter()
 
@@ -54,6 +54,11 @@ class MeleeIn(BaseModel):
     response: str
     attacker_roll: int | None = None
     defender_roll: int | None = None
+    bonus_dice: int = Field(default=0, ge=0)
+    penalty_dice: int = Field(default=0, ge=0)
+    defenses_used_this_round: int = Field(default=0, ge=0)
+    defender_attacks_per_round: int = Field(default=1, ge=0)
+    immune_outnumbered: bool = False
     seed: int | None = None
     queue: list[int] = Field(default_factory=list)
 
@@ -68,6 +73,18 @@ class ManeuverIn(BaseModel):
     defender_roll: int | None = None
     bonus_dice: int = Field(default=0, ge=0)
     penalty_dice: int = Field(default=0, ge=0)
+    defenses_used_this_round: int = Field(default=0, ge=0)
+    defender_attacks_per_round: int = Field(default=1, ge=0)
+    immune_outnumbered: bool = False
+    disadvantage_mode: str = "penalty_on_target"
+    fall_feet: int | None = Field(default=None, ge=0)
+    fall_surface: str | None = None
+    drain_characteristic: str | None = None
+    drain_formula: str | None = None
+    drain_permanent: bool = True
+    opposed_pow: bool = False
+    attacker_pow_roll: int | None = None
+    defender_pow_roll: int | None = None
     seed: int | None = None
     queue: list[int] = Field(default_factory=list)
 
@@ -77,6 +94,36 @@ class ShotIn(BaseModel):
     target: dict
     difficulty: str = "常规"
     roll: int | None = None
+    bonus_dice: int = Field(default=0, ge=0)
+    penalty_dice: int = Field(default=0, ge=0)
+    accumulated_penalty: int = Field(default=0, ge=0)
+    half_hidden: bool = False
+    seed: int | None = None
+    queue: list[int] = Field(default_factory=list)
+
+
+class AutofireIn(BaseModel):
+    attacker: dict
+    targets: list[dict]
+    mode: str = "full_auto"
+    difficulty: str = "常规"
+    burst_size: int | None = None
+    bullets_per_target: int | None = None
+    magazine: int | None = Field(default=None, ge=0)
+    malfunction: int | None = Field(default=None, ge=0, le=100)
+    fault_kind: str | None = None
+    rolls: list[int] | None = None
+    bonus_dice: int = Field(default=0, ge=0)
+    penalty_dice: int = Field(default=0, ge=0)
+    seed: int | None = None
+    queue: list[int] = Field(default_factory=list)
+
+
+class SeekCoverIn(BaseModel):
+    actor: dict
+    roll: int | None = None
+    attacks_per_round: int = Field(default=1, ge=1)
+    already_attacked_this_round: bool = False
     seed: int | None = None
     queue: list[int] = Field(default_factory=list)
 
@@ -109,6 +156,19 @@ class InsightIn(BaseModel):
     intelligence: int = Field(ge=0)
     roll: int | None = None
     auto: bool = False
+    symptom_table: str = "vii"
+    expand_tables: bool = False
+    phobia_roll: int | None = None
+    mania_roll: int | None = None
+    phobia_entry: int | None = None
+    mania_entry: int | None = None
+    seed: int | None = None
+    queue: list[int] = Field(default_factory=list)
+
+
+class SymptomRollIn(BaseModel):
+    roll: int | None = None
+    entry: int | None = None
     seed: int | None = None
     queue: list[int] = Field(default_factory=list)
 
@@ -187,6 +247,11 @@ def combat_melee(body: MeleeIn) -> dict:
         body.defender_roll,
         _rng(body.seed),
         list(body.queue),
+        bonus_dice=body.bonus_dice,
+        penalty_dice=body.penalty_dice,
+        defenses_used_this_round=body.defenses_used_this_round,
+        defender_attacks_per_round=body.defender_attacks_per_round,
+        immune_outnumbered=body.immune_outnumbered,
     )
 
 
@@ -205,12 +270,70 @@ def combat_maneuver(body: ManeuverIn) -> dict:
         body.defender_effect,
         _rng(body.seed),
         list(body.queue),
+        defenses_used_this_round=body.defenses_used_this_round,
+        defender_attacks_per_round=body.defender_attacks_per_round,
+        immune_outnumbered=body.immune_outnumbered,
+        disadvantage_mode=body.disadvantage_mode,
+        fall_feet=body.fall_feet,
+        fall_surface=body.fall_surface,
+        drain_characteristic=body.drain_characteristic,
+        drain_formula=body.drain_formula,
+        drain_permanent=body.drain_permanent,
+        opposed_pow=body.opposed_pow,
+        attacker_pow_roll=body.attacker_pow_roll,
+        defender_pow_roll=body.defender_pow_roll,
     )
 
 
 @router.post("/rules/combat/shot")
 def combat_shot(body: ShotIn) -> dict:
-    return _call(resolve_shot, body.attacker, body.target, body.difficulty, body.roll, _rng(body.seed), list(body.queue))
+    return _call(
+        resolve_shot,
+        body.attacker,
+        body.target,
+        body.difficulty,
+        body.roll,
+        _rng(body.seed),
+        list(body.queue),
+        body.bonus_dice,
+        body.penalty_dice,
+        body.accumulated_penalty,
+        body.half_hidden,
+    )
+
+
+@router.post("/rules/combat/autofire")
+def combat_autofire(body: AutofireIn) -> dict:
+    return _call(
+        resolve_autofire,
+        body.attacker,
+        body.targets,
+        mode=body.mode,
+        difficulty=body.difficulty,
+        burst_size=body.burst_size,
+        bullets_per_target=body.bullets_per_target,
+        magazine=body.magazine,
+        malfunction=body.malfunction,
+        fault_kind=body.fault_kind,
+        rolls=body.rolls,
+        rng=_rng(body.seed),
+        queue=list(body.queue),
+        bonus_dice=body.bonus_dice,
+        penalty_dice=body.penalty_dice,
+    )
+
+
+@router.post("/rules/combat/seek-cover")
+def combat_seek_cover(body: SeekCoverIn) -> dict:
+    return _call(
+        resolve_seek_cover,
+        body.actor,
+        body.roll,
+        _rng(body.seed),
+        list(body.queue),
+        attacks_per_round=body.attacks_per_round,
+        already_attacked_this_round=body.already_attacked_this_round,
+    )
 
 
 @router.post("/rules/combat/first-aid")
@@ -244,7 +367,23 @@ def sanity_insight(body: InsightIn) -> dict:
         _rng(body.seed),
         list(body.queue),
         auto=body.auto,
+        symptom_table=body.symptom_table,
+        expand_tables=body.expand_tables,
+        phobia_roll=body.phobia_roll,
+        mania_roll=body.mania_roll,
+        phobia_entry=body.phobia_entry,
+        mania_entry=body.mania_entry,
     )
+
+
+@router.post("/rules/sanity/phobia")
+def sanity_phobia(body: SymptomRollIn) -> dict:
+    return _call(resolve_phobia_roll, body.roll, body.entry, _rng(body.seed), list(body.queue))
+
+
+@router.post("/rules/sanity/mania")
+def sanity_mania(body: SymptomRollIn) -> dict:
+    return _call(resolve_mania_roll, body.roll, body.entry, _rng(body.seed), list(body.queue))
 
 
 def _rng(seed: int | None) -> random.Random:

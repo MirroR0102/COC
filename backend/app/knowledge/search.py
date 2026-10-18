@@ -1,7 +1,7 @@
-"""从资料/rulebook-kb 的 Markdown 里按关键词找条文。
+"""从资料/rulebook-kb 的 Markdown 里找条文。
 
-不读取向量库，也不产生出目、伤害或理智损失。
-目录缺失时返回空结果，不抛给进程。
+默认按关键词。只有 Chroma 开关打开并且集合可用时才走向量，失败则退回关键词。
+不产生出目、伤害或理智损失。目录缺失时返回空结果，不抛给进程。
 """
 from __future__ import annotations
 
@@ -23,13 +23,20 @@ _cache_info: dict = {"ready": False, "files": 0, "error": "尚未索引"}
 
 
 def index_status(root: Path | None = None) -> dict:
-    chunks, info = _index(root or RULEBOOK_KB)
-    return {
+    base = root or RULEBOOK_KB
+    chunks, info = _index(base)
+    payload = {
         "ready": info["ready"],
         "files": info["files"],
         "chunks": len(chunks),
         "error": info["error"],
+        "backend": "keyword",
     }
+    if root is None or base == RULEBOOK_KB:
+        from app.knowledge.chroma_index import apply_status
+
+        payload = apply_status(payload, chunks)
+    return payload
 
 
 def search_knowledge(
@@ -50,10 +57,17 @@ def search_knowledge(
         "error": info["error"],
         "query": text,
         "files": info["files"],
+        "backend": "keyword",
         "results": [],
     }
     if not text or not info["ready"]:
         return payload
+    if base == RULEBOOK_KB:
+        from app.knowledge.chroma_index import try_search
+
+        found = try_search(text, limit=limit, source=source, root=base)
+        if found is not None:
+            return found
     ranked: list[tuple[float, dict]] = []
     best: dict[str, tuple[float, dict]] = {}
     for chunk in chunks:

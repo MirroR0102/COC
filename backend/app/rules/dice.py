@@ -14,10 +14,13 @@ _LEVEL_RANK = {
     "极难成功": 4,
     "大成功": 5,
 }
+_DIFFICULTY_LADDER = ("常规", "困难", "极难", "大成功", "不可能")
 _DIFFICULTY_LEVEL = {
     "常规": "常规成功",
     "困难": "困难成功",
     "极难": "极难成功",
+    "大成功": "大成功",
+    "不可能": "大成功",
 }
 
 
@@ -47,13 +50,39 @@ def fifth_value(value: int) -> int:
 
 
 def required_value(value: int, difficulty: str = "常规") -> int:
+    """大成功难度的门槛是 1。不可能难度的门槛是 0，检定恒失败。"""
     if difficulty == "常规":
         return value
     if difficulty == "困难":
         return half_value(value)
     if difficulty == "极难":
         return fifth_value(value)
-    raise ValueError("难度须为常规、困难或极难")
+    if difficulty == "大成功":
+        return 1
+    if difficulty == "不可能":
+        return 0
+    raise ValueError("难度须为常规、困难、极难、大成功或不可能")
+
+
+def cap_penalty_escalate_difficulty(difficulty: str = "常规", bonus_dice: int = 0, penalty_dice: int = 0) -> dict:
+    """净惩罚超过 2 枚时停在 2，每多出 1 枚就把难度升一级。
+
+    阶梯是常规、困难、极难、大成功、不可能。已经到不可能时不再升级，惩罚仍是 2。
+    奖励与惩罚先按 net_dice 抵消。返回的奖罚是抵消并封顶之后的枚数，可以直接再交给 net_dice。
+    escalations 是实际升了几级，到顶之后多出来的惩罚不再计入。
+    """
+    if difficulty not in _DIFFICULTY_LADDER:
+        raise ValueError("难度须为常规、困难、极难、大成功或不可能")
+    info = net_dice(bonus_dice, penalty_dice)
+    if info["net"] >= 0:
+        kept = net_dice(info["net"], 0)
+        return {**kept, "difficulty": difficulty, "escalations": 0}
+    raw_penalty = -info["net"]
+    overflow = max(0, raw_penalty - 2)
+    index = _DIFFICULTY_LADDER.index(difficulty)
+    climbed = min(overflow, len(_DIFFICULTY_LADDER) - 1 - index)
+    kept = net_dice(0, min(raw_penalty, 2))
+    return {**kept, "difficulty": _DIFFICULTY_LADDER[index + climbed], "escalations": climbed}
 
 
 def net_dice(bonus_dice: int = 0, penalty_dice: int = 0) -> dict:
@@ -137,6 +166,10 @@ def skill_check(value: int, roll: int, difficulty: str = "常规") -> dict:
         level = "常规成功"
     else:
         level = "失败"
+    if difficulty == "不可能":
+        success = False
+    else:
+        success = _LEVEL_RANK[level] >= _LEVEL_RANK[_DIFFICULTY_LEVEL[difficulty]]
     return {
         "value": value,
         "roll": roll,
@@ -145,7 +178,7 @@ def skill_check(value: int, roll: int, difficulty: str = "常规") -> dict:
         "half": half_value(value),
         "fifth": fifth_value(value),
         "level": level,
-        "success": _LEVEL_RANK[level] >= _LEVEL_RANK[_DIFFICULTY_LEVEL[difficulty]],
+        "success": success,
     }
 
 

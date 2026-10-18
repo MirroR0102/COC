@@ -207,6 +207,15 @@ def _prepare(action: dict) -> dict:
         "penalty_dice": action.get("penalty_dice") or 0,
         "effect": action.get("effect") or "",
         "defender_effect": action.get("defender_effect") or "",
+        "disadvantage_mode": action.get("disadvantage_mode") or "penalty_on_target",
+        "fall_feet": action.get("fall_feet"),
+        "fall_surface": action.get("fall_surface"),
+        "drain_characteristic": action.get("drain_characteristic"),
+        "drain_formula": action.get("drain_formula"),
+        "drain_permanent": action.get("drain_permanent") if action.get("drain_permanent") is not None else True,
+        "opposed_pow": bool(action.get("opposed_pow")),
+        "attacker_pow_roll": action.get("attacker_pow_roll"),
+        "defender_pow_roll": action.get("defender_pow_roll"),
     }
     rng = random.Random(prepared["seed"]) if prepared["seed"] is not None else random.Random()
     _fill_click(prepared, rng)
@@ -285,6 +294,15 @@ def _settle(action: dict, rng: random.Random) -> dict:
             action.get("defender_effect") or None,
             rng,
             queue,
+            disadvantage_mode=action.get("disadvantage_mode") or "penalty_on_target",
+            fall_feet=action.get("fall_feet"),
+            fall_surface=action.get("fall_surface"),
+            drain_characteristic=action.get("drain_characteristic"),
+            drain_formula=action.get("drain_formula"),
+            drain_permanent=action.get("drain_permanent") if action.get("drain_permanent") is not None else True,
+            opposed_pow=bool(action.get("opposed_pow")),
+            attacker_pow_roll=action.get("attacker_pow_roll"),
+            defender_pow_roll=action.get("defender_pow_roll"),
         )
     if kind == "melee":
         return resolve_melee(
@@ -426,6 +444,9 @@ def _vitals(action: dict, result: dict) -> dict:
                     "prone": bool(person.get("prone")),
                     "restrained": bool(person.get("restrained")),
                     "moved": bool(person.get("moved")),
+                    "disadvantaged": bool(person.get("disadvantaged")),
+                    "knocked_off": bool(person.get("knocked_off")),
+                    "through_window": bool(person.get("through_window")),
                 }
             )
     return {
@@ -459,11 +480,31 @@ def _click_maneuver(action: dict, rng: random.Random) -> None:
         action["attacker_roll"] = picked["roll"]
         action["_attacker_dice"] = picked
         return
-    if action["response"] == "无" or action["attacker_roll"] is None:
+    if action["response"] != "无" and action["attacker_roll"] is not None and not defender.get("auto") and action["defender_roll"] is None:
+        action["defender_roll"] = _defender_clicked_roll(action, defender, attacker, rng)
         return
-    if defender.get("auto") or action["defender_roll"] is not None:
+    _click_pow(action, rng)
+
+
+def _click_pow(action: dict, rng: random.Random) -> None:
+    if not action.get("opposed_pow"):
         return
-    action["defender_roll"] = _defender_clicked_roll(action, defender, attacker, rng)
+    names = {action.get("effect") or ""}
+    if action.get("response") == "战技":
+        names.add(action.get("defender_effect") or "")
+    if "吸取属性" not in names:
+        return
+    attacker = action.get("attacker") or {}
+    defender = action.get("defender") or {}
+    if action.get("attacker_roll") is None:
+        return
+    if not attacker.get("auto") and action.get("attacker_pow_roll") is None:
+        action["attacker_pow_roll"] = roll_d100(rng)["roll"]
+        return
+    if action.get("response") != "无" and action.get("defender_roll") is None:
+        return
+    if not defender.get("auto") and action.get("defender_pow_roll") is None:
+        action["defender_pow_roll"] = roll_d100(rng)["roll"]
 
 
 def _auto_maneuver(action: dict, rng: random.Random) -> None:

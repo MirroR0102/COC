@@ -1,4 +1,6 @@
+import { useEffect, useState } from 'react'
 import { NavLink, Route, Routes } from 'react-router-dom'
+import { authToken, currentAccount, subscribeAuth } from './api/client'
 import Create from './pages/Create'
 import Game from './pages/Game'
 import Lobby from './pages/Lobby'
@@ -12,6 +14,7 @@ export default function App() {
         <div className="brand-block">
           <p className="brand">旧日低语</p>
           <p className="brand-note">骰点只在服务端落下</p>
+          <AuthNote />
         </div>
         <nav>
           <NavLink to="/" end>
@@ -35,4 +38,34 @@ export default function App() {
       </main>
     </div>
   )
+}
+
+function AuthNote() {
+  const [name, setName] = useState('')
+
+  useEffect(() => {
+    let cancelled = false
+    const load = () => {
+      if (!authToken()) {
+        if (!cancelled) setName('')
+        return
+      }
+      currentAccount()
+        .then((body) => {
+          if (!cancelled) setName(body.user.username)
+        })
+        .catch(() => {
+          if (!cancelled) setName('')
+        })
+    }
+    load()
+    const stop = subscribeAuth(load)
+    return () => {
+      cancelled = true
+      stop()
+    }
+  }, [])
+
+  if (!name) return null
+  return <p className="brand-note">已登录 · {name}</p>
 }

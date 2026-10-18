@@ -5,6 +5,7 @@ export type Health = {
   llm: string
   mysql: string
   chroma: string
+  auth?: string
   rulebook: {
     root: string
     keeper: boolean
@@ -243,7 +244,7 @@ export async function submitSkills(body: {
 export async function act(payload: ActPayload): Promise<GameEvent[]> {
   const response = await fetch('/api/game/act', {
     method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
+    headers: authHeaders({ 'Content-Type': 'application/json' }),
     body: JSON.stringify(payload),
   })
   if (!response.ok) throw new Error(await errorMessage(response))
@@ -297,6 +298,35 @@ export function getScenario(id: string): Promise<ScenarioDetail> {
 export function searchKnowledge(query: string, source = 'all', limit = 5): Promise<KnowledgeSearch> {
   const params = new URLSearchParams({ q: query, source, limit: String(limit) })
   return request(`/api/knowledge/search?${params.toString()}`)
+}
+
+export type AdviseKind =
+  | 'name'
+  | 'backstory'
+  | 'explain'
+  | 'occupation_tips'
+  | 'occupation_suggest'
+  | 'polish'
+  | 'scenario_suggest'
+
+export type AdviseResult = {
+  kind: string
+  suggestion: string
+  suggestions: string[]
+  llm_used: boolean
+  llm_note: string
+  refs: { heading?: string; excerpt?: string; path?: string }[]
+}
+
+export function adviseCreate(body: {
+  kind: AdviseKind
+  llm?: boolean
+  context?: Record<string, unknown>
+  q?: string
+  tone?: string
+  era?: string
+}): Promise<AdviseResult> {
+  return request('/api/create/advise', { ...body, llm: body.llm ?? false })
 }
 
 export function askKnowledge(query: string, source = 'all', llm = false, limit = 5): Promise<KnowledgeAsk> {
@@ -368,15 +398,77 @@ export function cloneSession(id: string, scope: 'full' | 'investigator'): Promis
 }
 
 export async function deleteSession(id: string): Promise<void> {
-  const response = await fetch(`/api/sessions/${id}`, { method: 'DELETE' })
+  const response = await fetch(`/api/sessions/${id}`, { method: 'DELETE', headers: authHeaders() })
   if (!response.ok) throw new Error(await errorMessage(response))
+}
+
+/** 本机登录 token。键名固定为 coc-auth-token。 */
+export const AUTH_TOKEN_KEY = 'coc-auth-token'
+
+export type AuthUser = {
+  id: string
+  username: string
+}
+
+const authListeners = new Set<() => void>()
+
+export function authToken(): string {
+  try {
+    return localStorage.getItem(AUTH_TOKEN_KEY) ?? ''
+  } catch {
+    return ''
+  }
+}
+
+export function subscribeAuth(listener: () => void): () => void {
+  authListeners.add(listener)
+  return () => authListeners.delete(listener)
+}
+
+export function registerAccount(username: string, password: string): Promise<{ user: AuthUser }> {
+  return request('/api/auth/register', { username, password })
+}
+
+export async function loginAccount(username: string, password: string): Promise<{ token: string; user: AuthUser }> {
+  const body = await request<{ token: string; user: AuthUser }>('/api/auth/login', { username, password })
+  localStorage.setItem(AUTH_TOKEN_KEY, body.token)
+  authListeners.forEach((listener) => listener())
+  return body
+}
+
+export function currentAccount(): Promise<{ user: AuthUser }> {
+  return request('/api/auth/me')
+}
+
+export async function logoutAccount(): Promise<void> {
+  const token = authToken()
+  try {
+    if (token) {
+      const response = await fetch('/api/auth/logout', {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${token}` },
+      })
+      if (!response.ok && response.status !== 401) throw new Error(await errorMessage(response))
+    }
+  } finally {
+    localStorage.removeItem(AUTH_TOKEN_KEY)
+    authListeners.forEach((listener) => listener())
+  }
+}
+
+function authHeaders(extra?: HeadersInit): Headers {
+  const headers = new Headers(extra)
+  const token = authToken()
+  if (token) headers.set('Authorization', `Bearer ${token}`)
+  return headers
 }
 
 async function request<T>(path: string, body?: unknown, method?: string): Promise<T> {
   const verb = method ?? (body === undefined ? 'GET' : 'POST')
+  const headers = authHeaders(body === undefined ? undefined : { 'Content-Type': 'application/json' })
   const response = await fetch(path, {
     method: verb,
-    headers: body === undefined ? undefined : { 'Content-Type': 'application/json' },
+    headers,
     body: body === undefined ? undefined : JSON.stringify(body),
   })
   if (!response.ok) throw new Error(await errorMessage(response))

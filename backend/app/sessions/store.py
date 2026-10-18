@@ -1,4 +1,4 @@
-"""本地 JSON 会话。只保存状态，不掷骰，也不在这里回复生命。"""
+"""会话门面。默认是本地 JSON。MySQL 只在开关打开并且连得上时接管同一套字段。不掷骰，也不在这里回复生命。"""
 from __future__ import annotations
 
 import json
@@ -21,6 +21,13 @@ class SessionNotFound(LookupError):
     pass
 
 
+class SessionDenied(Exception):
+    def __init__(self, status: int, detail: str) -> None:
+        self.status = status
+        self.detail = detail
+        super().__init__(detail)
+
+
 def sessions_dir() -> Path:
     override = os.environ.get("COC_SESSIONS_DIR", "").strip()
     if override:
@@ -28,7 +35,7 @@ def sessions_dir() -> Path:
     return BACKEND_DIR / "data" / "sessions"
 
 
-def create_session(body: dict) -> dict:
+def create_session(body: dict, owner_id: str | None = None) -> dict:
     investigator = _investigator(body.get("investigator"))
     now = _now()
     document = {
@@ -42,22 +49,26 @@ def create_session(body: dict) -> dict:
         "log": [],
         "pending_roll": None,
     }
+    owner = _owner_id(owner_id)
+    if owner:
+        document["owner_id"] = owner
     with _LOCK:
         _write(document)
     return document
 
 
-def list_sessions() -> list[dict]:
-    folder = sessions_dir()
-    if not folder.is_dir():
-        return []
+def list_sessions(viewer_id: str | None = None) -> list[dict]:
+    """已登录只列自己的会话。未登录只列没有 owner_id 的旧会话。"""
+    viewer = _owner_id(viewer_id)
     rows = []
-    for path in folder.glob("*.json"):
-        try:
-            document = json.loads(path.read_text(encoding="utf-8"))
-        except (OSError, UnicodeError, json.JSONDecodeError):
-            continue
+    for document in _load_documents():
         if not isinstance(document, dict) or not document.get("id"):
+            continue
+        owner = _owner_id(document.get("owner_id"))
+        if viewer:
+            if owner != viewer:
+                continue
+        elif owner:
             continue
         investigator = document.get("investigator") if isinstance(document.get("investigator"), dict) else {}
         rows.append(
@@ -77,6 +88,18 @@ def list_sessions() -> list[dict]:
 
 
 def get_session(session_id: str) -> dict:
+    _valid_id(session_id)
+    if _mysql_on():
+        from app.db.mysql import load_session
+
+        try:
+            document = load_session(session_id)
+        except Exception:
+            document = None
+        else:
+            if document is None:
+                raise SessionNotFound(session_id)
+            return document
     path = _path(session_id)
     if not path.is_file():
         raise SessionNotFound(session_id)
@@ -136,6 +159,18 @@ def clone_session(session_id: str, scope: str = "full") -> dict:
 
 
 def delete_session(session_id: str) -> None:
+    _valid_id(session_id)
+    if _mysql_on():
+        from app.db.mysql import delete_session_row
+
+        try:
+            removed = delete_session_row(session_id)
+        except Exception:
+            removed = False
+        else:
+            if not removed:
+                raise SessionNotFound(session_id)
+            return
     path = _path(session_id)
     if not path.is_file():
         raise SessionNotFound(session_id)
@@ -267,17 +302,78 @@ def _known_scenario(value: object) -> str | None:
     return text
 
 
+def require_owner(document: dict, user_id: str | None) -> None:
+    """无主会话保持原样。有主时，未登录 401，别人 403。不改生命。"""
+    owner = _owner_id(document.get("owner_id"))
+    if not owner:
+        return
+    if not user_id:
+        raise SessionDenied(401, "这个会话需要登录后才能使用")
+    if user_id != owner:
+        raise SessionDenied(403, "这不是你的会话")
+
+
+def _owner_id(value: object) -> str | None:
+    if not isinstance(value, str):
+        return None
+    text = value.strip()
+    if not text or not _ID.fullmatch(text):
+        return None
+    return text
+
+
 def _now() -> str:
     return datetime.now(timezone.utc).isoformat()
 
 
 def _path(session_id: str) -> Path:
-    if not isinstance(session_id, str) or not _ID.fullmatch(session_id):
-        raise SessionNotFound(str(session_id))
+    _valid_id(session_id)
     return sessions_dir() / f"{session_id}.json"
 
 
+def _valid_id(session_id: str) -> str:
+    if not isinstance(session_id, str) or not _ID.fullmatch(session_id):
+        raise SessionNotFound(str(session_id))
+    return session_id
+
+
+def _mysql_on() -> bool:
+    from app.db.mysql import using_mysql
+
+    return using_mysql()
+
+
+def _load_documents() -> list[dict]:
+    if _mysql_on():
+        from app.db.mysql import load_all_sessions
+
+        try:
+            return load_all_sessions()
+        except Exception:
+            pass
+    folder = sessions_dir()
+    if not folder.is_dir():
+        return []
+    documents = []
+    for path in folder.glob("*.json"):
+        try:
+            document = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, UnicodeError, json.JSONDecodeError):
+            continue
+        if isinstance(document, dict):
+            documents.append(document)
+    return documents
+
+
 def _write(document: dict) -> None:
+    if _mysql_on():
+        from app.db.mysql import save_session
+
+        try:
+            save_session(document)
+            return
+        except Exception:
+            pass
     folder = sessions_dir()
     folder.mkdir(parents=True, exist_ok=True)
     target = _path(document["id"])

@@ -10,7 +10,7 @@ from fastapi.testclient import TestClient
 
 from app.graph.game import run_turn
 from app.main import app
-from app.rules.combat import maneuver_dice_budget, resolve_maneuver
+from app.rules.combat import fall_damage_formula, maneuver_dice_budget, outnumbered_bonus, resolve_maneuver, resolve_melee, resolve_shot
 from app.rules.dice import select_bonus_penalty
 
 
@@ -101,9 +101,10 @@ def main() -> None:
     expect(counter["winner"] == "defender" and counter["damage"] == 0 and counter["attacker"]["disarmed"] is True, counter)
     expect(counter["defender"].get("moved") is not True, "失败方的拖拽不应生效")
 
-    unsupported = resolve_maneuver(person("甲", 80, 1), person("乙", 20, 1), "无", "撞落", attacker_roll=10)
-    expect(unsupported["attacker_level"] == "极难成功" and unsupported["maneuver_result"]["applied"] is False, unsupported)
-    expect("撞落" in unsupported["maneuver_result"]["unsupported"] and unsupported["defender"]["hp"] == 12, unsupported["maneuver_result"])
+    knocked = resolve_maneuver(person("甲", 80, 1), person("乙", 20, 1), "无", "撞落", attacker_roll=10)
+    expect(knocked["attacker_level"] == "极难成功" and knocked["maneuver_result"]["applied"] is True, knocked)
+    expect(knocked["defender"]["knocked_off"] is True and knocked["damage"] == 0 and knocked["defender"]["hp"] == 12, knocked)
+    expect(knocked["maneuver_result"]["unsupported"] == [], knocked["maneuver_result"]["unsupported"])
 
     waiting = resolve_maneuver(person("甲", 40, 0), person("乙", 40, 2), "闪避", "抱摔")
     expect(waiting["pending"]["net_kind"] == "penalty" and waiting["pending"]["build_penalty"] == 2, waiting["pending"])
@@ -142,6 +143,145 @@ def main() -> None:
     )
     expect(finished["resolution"]["pending"] is None, finished)
     expect("narration" in [item["event"] for item in finished["events"]] or finished["resolution"].get("possible") is False, finished["events"])
+
+    expect(outnumbered_bonus(1, 1, False) == 1, "已闪避一次应给近战奖励")
+    expect(outnumbered_bonus(0, 1, False) == 0 and outnumbered_bonus(2, 3, False) == 0, "防御次数不够不加")
+    expect(outnumbered_bonus(3, 3, False) == 1 and outnumbered_bonus(5, 1, True) == 0, "多攻达标才加，免疫不加")
+    rewarded = resolve_melee(person("甲", 40, 0), person("乙", 40, 0), "无", attacker_roll=50, defenses_used_this_round=1)
+    expect(rewarded["outnumbered_bonus"] == 1 and rewarded["net"] == 1 and rewarded["net_kind"] == "bonus", rewarded)
+    untouched = resolve_melee(person("甲", 40, 0), person("乙", 40, 0), "无", attacker_roll=50)
+    expect(untouched["outnumbered_bonus"] == 0 and untouched["net"] == 0, untouched)
+    immune = resolve_melee(
+        person("甲", 40, 0),
+        person("乙", 40, 0),
+        "无",
+        attacker_roll=50,
+        defenses_used_this_round=4,
+        immune_outnumbered=True,
+    )
+    expect(immune["outnumbered_bonus"] == 0 and immune["net"] == 0, immune)
+    maneuver_bonus = resolve_maneuver(
+        person("甲", 50, 0),
+        person("乙", 20, 0),
+        "无",
+        "缴械",
+        attacker_roll=40,
+        defenses_used_this_round=1,
+    )
+    expect(maneuver_bonus["maneuver_result"]["outnumbered_bonus"] == 1 and maneuver_bonus["maneuver_result"]["net"] == 1, maneuver_bonus)
+    expect("寡不敌众" not in maneuver_bonus["maneuver_result"]["unsupported"], maneuver_bonus["maneuver_result"]["unsupported"])
+    shot = resolve_shot(
+        {"id": "枪", "shoot": 40, "damage": "1D3", "hp": 10, "max_hp": 10, "auto": True, "impaling": False},
+        {"id": "靶", "hp": 10, "max_hp": 10, "armor": 0, "con": 50},
+        roll=80,
+    )
+    expect(shot["net"] == 0 and "outnumbered_bonus" not in shot, shot)
+
+    expect(fall_damage_formula(10, "淤泥") == "1D3", fall_damage_formula(10, "淤泥"))
+    expect(fall_damage_formula(20, "草地") == "2D6", fall_damage_formula(20, "草地"))
+    expect(fall_damage_formula(10, "水泥") == "1D10" and fall_damage_formula(20, "concrete") == "2D10", "水泥段落不对")
+    expect(fall_damage_formula(25, "水泥") == "2D10" and fall_damage_formula(9, "水泥") == "0", "不足 10 英尺或 25 英尺合成不对")
+
+    marked = resolve_maneuver(person("甲", 60, 0), person("乙", 30, 0), "无", "持续劣势", attacker_roll=30)
+    expect(marked["maneuver_result"]["applied"] is True and marked["damage"] == 0 and marked["defender"]["hp"] == 12, marked)
+    expect(marked["defender"]["disadvantaged"] is True and marked["maneuver_result"]["disadvantage_mode"] == "penalty_on_target", marked)
+    allied = resolve_maneuver(
+        person("甲", 60, 0),
+        person("乙", 30, 0),
+        "无",
+        "持续劣势",
+        attacker_roll=30,
+        disadvantage_mode="bonus_vs_target",
+    )
+    expect(allied["defender"]["disadvantage_mode"] == "bonus_vs_target" and allied["defender"]["hp"] == 12, allied)
+    legacy = resolve_maneuver(person("甲", 60, 0), person("乙", 30, 0), "无", "持续伤害", attacker_roll=30)
+    expect(legacy["maneuver_result"]["effect"] == "持续劣势" and "旧名" in legacy["maneuver_result"]["reason"], legacy["maneuver_result"])
+    expect("持续伤害" not in legacy["maneuver_result"]["unsupported"] and legacy["defender"]["hp"] == 12, legacy)
+
+    fallen = resolve_maneuver(
+        person("甲", 60, 0),
+        person("乙", 30, 0, hp=12),
+        "无",
+        "撞落",
+        attacker_roll=30,
+        fall_feet=20,
+        fall_surface="水泥",
+        queue=[3, 4],
+    )
+    expect(fallen["maneuver_result"]["fall_formula"] == "2D10" and fallen["damage"] == 7, fallen)
+    expect(fallen["defender"]["hp"] == 5 and fallen["defender"]["knocked_off"] is True, fallen["defender"])
+    window = resolve_maneuver(
+        person("甲", 60, 0),
+        person("乙", 30, 0, hp=12),
+        "无",
+        "推出窗外",
+        attacker_roll=30,
+        fall_feet=10,
+        fall_surface="草地",
+        queue=[4],
+    )
+    expect(window["maneuver_result"]["effect"] == "推出窗外" and window["maneuver_result"]["fall_formula"] == "1D6", window["maneuver_result"])
+    expect(window["damage"] == 4 and window["defender"]["hp"] == 8 and window["defender"]["through_window"] is True, window["defender"])
+
+    victim = person("乙", 30, 0)
+    victim["str"] = 40
+    drained = resolve_maneuver(
+        person("甲", 60, 0),
+        victim,
+        "无",
+        "吸取属性",
+        attacker_roll=30,
+        drain_characteristic="STR",
+        drain_formula="1D10",
+        queue=[6],
+    )
+    expect(drained["maneuver_result"]["applied"] is True and drained["maneuver_result"]["drained"] == 6, drained["maneuver_result"])
+    expect(drained["defender"]["str"] == 34 and drained["defender"]["hp"] == 12 and drained["damage"] == 0, drained["defender"])
+    waiting_drain = resolve_maneuver(
+        person("甲", 60, 0),
+        person("乙", 30, 0),
+        "无",
+        "吸取属性",
+        drain_characteristic="CON",
+        drain_formula="1D3",
+    )
+    expect(waiting_drain["pending"]["kind"] == "战技" and waiting_drain.get("narration", "") == "", waiting_drain)
+
+    attacker = person("甲", 60, 0)
+    attacker["pow"] = 50
+    resistant = person("乙", 30, 0)
+    resistant["pow"] = 50
+    resistant["str"] = 40
+    resisted = resolve_maneuver(
+        attacker,
+        resistant,
+        "无",
+        "吸取属性",
+        attacker_roll=30,
+        drain_characteristic="STR",
+        drain_formula="1D10",
+        opposed_pow=True,
+        attacker_pow_roll=80,
+        defender_pow_roll=30,
+        queue=[6],
+    )
+    expect(resisted["maneuver_result"]["applied"] is False and resisted["defender"]["str"] == 40, resisted["maneuver_result"])
+    expect(resisted["defender"]["hp"] == 12, resisted["defender"])
+
+    client_effect = client.post(
+        "/api/rules/combat/maneuver",
+        json={
+            "attacker": person("甲", 60, 0),
+            "defender": person("乙", 30, 0),
+            "response": "无",
+            "effect": "持续劣势",
+            "attacker_roll": 30,
+            "disadvantage_mode": "bonus_vs_target",
+        },
+    )
+    posted = client_effect.json()
+    expect(client_effect.status_code == 200 and posted["maneuver_result"]["applied"] is True, client_effect.text)
+    expect(posted["defender"]["disadvantaged"] is True and posted["damage"] == 0, posted)
 
     print("maneuver ok")
 

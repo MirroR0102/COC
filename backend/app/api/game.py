@@ -1,13 +1,14 @@
 """KP 回合的流式入口。数值仍只来自规则引擎。"""
 import json
 
-from fastapi import APIRouter, HTTPException
+from fastapi import APIRouter, Header, HTTPException
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field
 
+from app.api.auth import user_from_authorization
 from app.graph.game import run_turn
 from app.scenarios.loader import ScenarioNotFound, opening_text
-from app.sessions.store import SessionNotFound, apply_engine_events, get_session
+from app.sessions.store import SessionDenied, SessionNotFound, apply_engine_events, get_session, require_owner
 
 router = APIRouter()
 
@@ -43,19 +44,32 @@ class ActIn(BaseModel):
     penalty_dice: int = 0
     effect: str = ""
     defender_effect: str = ""
+    disadvantage_mode: str = "penalty_on_target"
+    fall_feet: int | None = None
+    fall_surface: str | None = None
+    drain_characteristic: str | None = None
+    drain_formula: str | None = None
+    drain_permanent: bool = True
+    opposed_pow: bool = False
+    attacker_pow_roll: int | None = None
+    defender_pow_roll: int | None = None
 
 
 @router.post("/game/act")
-def act(body: ActIn) -> StreamingResponse:
+def act(body: ActIn, authorization: str | None = Header(default=None)) -> StreamingResponse:
     payload = body.model_dump()
     session_id = payload.pop("session_id", None)
     opening = payload.pop("opening", False)
+    user = user_from_authorization(authorization)
     document = None
     if session_id:
         try:
             document = get_session(session_id)
+            require_owner(document, user["id"] if user else None)
         except SessionNotFound as exc:
             raise HTTPException(status_code=404, detail="会话不存在") from exc
+        except SessionDenied as exc:
+            raise HTTPException(status_code=exc.status, detail=exc.detail) from exc
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
     opener = ""

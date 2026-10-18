@@ -2,6 +2,8 @@
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 
+from app.api.auth import router as auth_router
+from app.api.create import router as create_router
 from app.api.game import router as game_router
 from app.api.knowledge import router as knowledge_router
 from app.api.routes import router
@@ -26,6 +28,8 @@ app.add_middleware(
 
 app.include_router(router, prefix="/api")
 app.include_router(rules_router, prefix="/api")
+app.include_router(create_router, prefix="/api")
+app.include_router(auth_router, prefix="/api")
 app.include_router(game_router, prefix="/api")
 app.include_router(knowledge_router, prefix="/api")
 app.include_router(sessions_router, prefix="/api")

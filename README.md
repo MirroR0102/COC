@@ -11,11 +11,11 @@
 
 ---
 
-## 当前状态（2026-10-17）
+## 当前状态（2026-10-18）
 
 旧的 `backend/` 与 `frontend/` 已清空，重做成可启动的骨架。规则底稿留在本地 [`资料/rulebook-kb/`](./资料/rulebook-kb/)（守秘人 + 调查员）和 `资料/rulebook-text/`。
 
-现在能做的事：大厅查看服务健康、本机会话和原创短篇；建卡向导掷属性、看派生、选职业并提交技能点，确认后可保存为会话；选中剧本后可以写入会话再开跑；跑团页加载会话后提交行动，技能和射击可以带奖励骰或惩罚骰，也可以使用战技。需要检定时先停住，点「掷骰」后才看到出目和叙事。结算之后的叙事会附上最多两条规则摘录；规则库缺失时仍是原来的固定句。也可以读当前剧本的开场。检索页按词查找规则书章节摘录。规则接口仍负责检定、战斗、战技和理智。检索和剧本都不改数值。没有登录。会话是这台电脑上的 JSON 文件。示范剧本是原创教学短篇，不是市售模组。
+现在能做的事：大厅查看服务健康、本机会话和原创短篇；建卡向导掷属性、看派生、选职业并提交技能点，确认后可保存为会话。建卡页可以打开顾问，要一段姓名、背景或分配思路；这个开关默认关着，关掉时不会请求大模型。顾问只写文案，填进姓名或简介不会改已经掷出的属性，也不能代替技能提交。选中剧本后可以写入会话再开跑；跑团页加载会话后提交行动，技能和射击可以带奖励骰或惩罚骰，也可以使用战技。需要检定时先停住，点「掷骰」后才看到出目和叙事。结算之后的叙事会附上最多两条规则摘录；规则库缺失时仍是原来的固定句。也可以读当前剧本的开场。检索页按词查找规则书章节摘录。规则接口负责检定、战斗、战技、寡不敌众、寻找掩体、半遮掩、连射惩罚封顶、全自动弹幕和理智。战技还包括持续劣势、撞落、推出窗外和吸取属性。临时疯狂成功后会再掷战斗轮和表Ⅶ症状；也可以改用表Ⅷ，并查恐惧或躁狂百表。检索和剧本都不改数值。大厅可以注册本机账号并登录；登录后只看到自己的会话，不登录仍可掷骰、建卡和检索，并看到没有主人的旧会话。账号和会话默认都在这台电脑的文件里。`.env` 里把 `COC_MYSQL_ENABLED` 或 `COC_CHROMA_ENABLED` 设成 true 并且真能连上，才会改用 MySQL 或 Chroma；连不上就自动退回文件和关键词检索。示范剧本是原创教学短篇，不是市售模组。
 
 ### 规则真源
 
@@ -40,7 +40,17 @@
 - [x] **补强 · 剧本**：两篇原创短篇。大厅写入会话；缺失的剧本 id 返回 404
 - [x] **补强 · 奖励骰与惩罚骰**：额外十位取高或取低，一枚奖励与一枚惩罚抵消
 - [x] **补强 · 战技**：缴械、击倒、抱摔、拖拽。成功不另造伤害
-- [ ] **再估**：战利品、不定性疯狂疗程、用户登录、寡不敌众、掩体
+- [x] **补强 · 连射难度**：第三枚及以后的净惩罚改为升难度
+- [x] **补强 · 全自动弹幕**：分组、短点射、换目标浪费弹、半中与贯穿、故障停火。跑团页还没有弹幕按钮
+- [x] **补强 · 寡不敌众**：达标后的近战加 1 枚奖励骰
+- [x] **补强 · 掩体**：寻找掩体和半遮掩。不改生命
+- [x] **补强 · 临时疯狂扣轮**：1D10 战斗轮和表Ⅶ症状。默认不展开百表
+- [x] **补强 · 剩余战技**：持续劣势、撞落、推出窗外、吸取属性。不每轮自动扣血，也不自动记到下一轮
+- [x] **补强 · 表ⅧⅨⅩ**：总结症状，以及恐惧和躁狂各 100 条。不自动改生命或物品
+- [x] **补强 · 建卡顾问**：默认关闭。只写姓名、背景和建议。掷骰和技能提交仍走规则接口
+- [x] **补强 · 轻量登录**：大厅可注册、登录和退出。会话按账号分开。默认存在本地文件
+- [x] **补强 · 可选 MySQL / Chroma**：默认关闭。配好并连上才保存账号、会话或改用向量检索
+- [ ] **再估**：战利品、不定性疯狂疗程、半自动整轮连射、恐惧躁狂的战斗惩罚
 
 ---
 
@@ -52,8 +62,9 @@
 | 前端 | React 18 + Vite + TS + React Router | 同左 |
 | 规则 | d100、检定、建卡、职业技能点、战斗、理智 | 同左 |
 | 编排 | LangGraph | 同左 |
-| LLM | 默认不调用；`llm=true` 且有密钥时只改写已结算叙事 | OpenAI 兼容 API（默认 DeepSeek）或 Ollama |
-| 存储 | 本地 JSON 会话（`backend/data/sessions/`，不提交） | MySQL + Chroma |
+| LLM | 叙事和建卡顾问默认都不调用。有密钥且明确打开时，叙事只改写已结算结果，顾问只写中文文案 | OpenAI 兼容 API（默认 DeepSeek）或 Ollama |
+| 存储 | 默认本地 JSON。打开 `COC_MYSQL_ENABLED` 且连上后，账号和会话改走 MySQL | 同左 |
+| 检索 | 默认关键词。打开 `COC_CHROMA_ENABLED` 且集合可用后走 Chroma，失败退回关键词 | 同左 |
 
 ## 目录结构
 
@@ -70,23 +81,37 @@ COC/
 │   ├── app/api/rules.py      # 规则接口
 │   ├── app/api/game.py       # KP 回合 SSE
 │   ├── app/api/knowledge.py  # 条文检索
+│   ├── app/api/create.py     # 建卡文案
+│   ├── app/create/advise.py  # 不掷骰，不分配技能
+│   ├── app/api/auth.py       # 注册、登录、退出
+│   ├── app/auth/store.py     # 默认文件账号，密码只存哈希
+│   ├── app/db/mysql.py       # 可选 MySQL
 │   ├── app/knowledge/search.py
-│   ├── app/sessions/store.py # JSON 会话
+│   ├── app/knowledge/chroma_index.py
+│   ├── app/sessions/store.py # 默认 JSON 会话
 │   ├── app/api/sessions.py
 │   ├── app/scenarios/loader.py
 │   ├── scenarios/            # 原创短篇，可提交
 │   ├── data/sessions/        # 运行时会话，gitignore
-│   ├── app/rules/            # dice · creation · skills · occupations · combat · sanity
+│   ├── data/users/           # 账号与 token，gitignore
+│   ├── app/rules/            # dice · creation · skills · occupations · combat · sanity · sanity_tables
 │   ├── app/graph/game.py     # LangGraph。检索只在结算后的叙事里
 │   ├── scripts/check_skeleton.py
 │   ├── scripts/check_rules_core.py
 │   ├── scripts/check_occupations.py
 │   ├── scripts/check_combat_sanity.py
+│   ├── scripts/check_sanity_tables.py
+│   ├── scripts/check_autofire_difficulty.py
+│   ├── scripts/check_autofire_barrage.py
 │   ├── scripts/check_kp.py
 │   ├── scripts/check_kp_knowledge.py
 │   ├── scripts/check_knowledge.py
 │   ├── scripts/check_sessions.py
 │   ├── scripts/check_scenarios.py
+│   ├── scripts/check_create_advise.py
+│   ├── scripts/check_auth.py
+│   ├── scripts/check_mysql_chroma.py
+│   ├── scripts/migrate_file_to_mysql.py
 │   ├── requirements.txt
 │   ├── .env                  # 本地密钥（gitignore）
 │   └── run.py                # http://127.0.0.1:8000
@@ -125,7 +150,7 @@ npm.cmd run dev    # http://localhost:5173
 > 执行策略 Restricted 时必须用 `npm.cmd`，不要用 `npm`。  
 > 8000 端口只能跑一份后端：`netstat -ano | findstr :8000`。
 
-不需要建库。`.env` 可以先留空；默认不连接模型，也不连接 MySQL 或 Chroma。
+不配库也能跑。`.env` 可以先留空；默认不连接模型，也不连接 MySQL 或 Chroma。要启用时看 `backend/.env.example` 里的开关，并自行安装 PyMySQL 或 chromadb。已有文件可在开关打开后用 `scripts/migrate_file_to_mysql.py` 导入。
 
 ---
 
@@ -140,17 +165,25 @@ npm.cmd run dev    # http://localhost:5173
 | POST | `/api/rules/derive` | 由属性计算生命、魔法、初始理智、伤害加值、体格、移动等 |
 | POST | `/api/rules/characteristics` | 按规则书掷一组属性。可选 `seed` |
 | POST | `/api/rules/combat/order` | 敏捷顺序。准备开火的枪排序时敏捷 +50 |
-| POST | `/api/rules/combat/melee` | 反击、闪避或无法防御。缺玩家出目时返回 `pending` |
-| POST | `/api/rules/combat/maneuver` | 战技。体格差距决定惩罚骰。缺出目时暂停。成功不另造伤害 |
-| POST | `/api/rules/combat/shot` | 射击。失败不造成伤害 |
+| POST | `/api/rules/combat/melee` | 反击、闪避或无法防御。缺玩家出目时返回 `pending`。可选奖罚骰和寡不敌众次数；不传时与原来相同 |
+| POST | `/api/rules/combat/maneuver` | 战技。体格差距决定惩罚骰。缺出目时暂停。默认不另造伤害。效果含缴械、击倒、抱摔、拖拽、持续劣势、撞落、推出窗外、吸取属性。旧名「持续伤害」按持续劣势处理。坠落要同时给高度和材质。吸取可带 POW 对抗，战技出目先于 POW。也可传寡不敌众字段 |
+| POST | `/api/rules/combat/shot` | 单发射击。失败不造成伤害。可传奖罚骰、连射累计惩罚和 `half_hidden`。超过 2 枚净惩罚会升难度 |
+| POST | `/api/rules/combat/autofire` | 一轮全自动或短点射。按技能分组，换目标浪费弹药，命中一半或极难全中。可传故障值和卡壳/哑弹。缺出目时暂停。不扣会话里的弹匣 |
+| POST | `/api/rules/combat/seek-cover` | 寻找掩体。缺出目时暂停。成功才让射击者受罚；无论成败都失去下次攻击。不改生命 |
 | POST | `/api/rules/combat/first-aid` | 急救。稳定濒死，不因此发动攻击 |
 | POST | `/api/rules/sanity` | 理智检定。成功/失败损失写在斜线两侧，例如 `0/1D6` 要拆成 `success` 与 `failure` |
-| POST | `/api/rules/sanity/insight` | 一次掉 5 点及以上后的智力检定。成功才临时疯狂 |
+| POST | `/api/rules/sanity/insight` | 智力检定。成功才临时疯狂。默认表Ⅶ，带小时、战斗轮和症状。`symptom_table=viii` 是总结症状，没有战斗轮。`expand_tables=true` 才展开恐惧或躁狂。失败不掷后面的骰 |
+| POST | `/api/rules/sanity/phobia` | 表Ⅸ恐惧。出目或指定条目 1–100。100 是双零 |
+| POST | `/api/rules/sanity/mania` | 表Ⅹ躁狂。与恐惧相同，返回 `mania_id` 等 |
 | GET | `/api/rules/occupations` | 职业公式、信用范围、本职技能名额。可选 `source` |
 | POST | `/api/rules/skills` | 提交本职点和兴趣点。投错技能、超过 99、信用不在职业范围内，返回 400 |
 | POST | `/api/game/act` | SSE。事件为 `pending_roll`、`roll`、`vitals`、`narration`、`done`。没出目时只有暂停，没有成败叙事，也不检索。结算后的 `narration` 可带最多两条 `refs`。`kind=maneuver` 是战技。技能和射击可带 `bonus_dice`、`penalty_dice`。带 `session_id` 时，把这些结果写回会话。`opening=true` 只摘当前剧本的开场，不掷骰、不检索 |
-| POST | `/api/sessions` | 用建卡结果创建会话 |
-| GET | `/api/sessions` | 会话列表 |
+| POST | `/api/auth/register` | 注册本机账号。密码至少 8 位。重名返回 400 |
+| POST | `/api/auth/login` | 返回 token。密码不对返回 401 |
+| GET | `/api/auth/me` | 带 `Authorization: Bearer`。失效返回 401 |
+| POST | `/api/auth/logout` | 作废 token |
+| POST | `/api/sessions` | 用建卡结果创建会话。登录后写入主人；不登录则仍是无主会话 |
+| GET | `/api/sessions` | 会话列表。登录后只有自己的；未登录只有无主的 |
 | GET | `/api/sessions/{id}` | 详情。没有这个 id 时返回 404 |
 | PUT | `/api/sessions/{id}` | 改名称、备注和剧本号。剧本号必须在目录中。不能把生命改高 |
 | POST | `/api/sessions/{id}/clone` | `{"scope":"full"}` 克隆整场；`{"scope":"investigator"}` 只克隆角色 |
@@ -159,11 +192,12 @@ npm.cmd run dev    # http://localhost:5173
 | GET | `/api/scenarios/{id}` | 正文。没有这个 id 时返回 404 |
 | GET | `/api/knowledge/search` | 例如 `q=战技` 或 `q=临时疯狂`。可选 `source` 与 `limit`。返回章节、路径和摘录 |
 | POST | `/api/knowledge/ask` | 先检索。默认不调用模型。有密钥且 `llm=true` 时，也只能根据摘录归纳 |
+| POST | `/api/create/advise` | 建卡文案。默认不调用模型。可以要姓名、背景、属性或派生的解释、点数思路、职业建议、润色和剧本建议。没有密钥时仍给一段模板，并说明没调用模型。职业和剧本只从现有目录里挑。不会返回技能表，也不能代替提交技能点 |
 | GET | `/docs` | 自动文档 |
 
 `/api/health` 里 `llm`、`mysql`、`chroma` 仍是 `unwired`：健康检查不代表模型已连接。条文检索看 `knowledge.ready`。玩家的攻击、闪避、射击、急救、技能和理智检定都要带上出目，或在 KP 请求里写 `click=true`，才会结算。伤害骰和敌人的攻击骰由服务掷。检索摘录只出现在叙事里，不参与这些结算。规则库打不开时，叙事退回固定句，接口不因此失败。
 
-重伤线是最大生命值的一半，15 点生命从 8 点伤害起算。轻伤打到 0 只昏迷。已重伤再到 0 点才濒死。理智一次损失达到 5 点才进入临时疯狂门槛；智力检定成功才会真正疯狂，失败则压抑记忆。
+重伤线是最大生命值的一半，15 点生命从 8 点伤害起算。轻伤打到 0 只昏迷。已重伤再到 0 点才濒死。理智一次损失达到 5 点才进入临时疯狂门槛；智力检定成功才会真正疯狂，失败则压抑记忆。成功后的扣轮和症状也由引擎掷，不会自动跳过战斗轮。
 
 职业技能点加在技能底值上，建卡不超过 99。母语从教育起算，闪避从敏捷的一半起算，信用评级必须落在职业范围内。创建时不能投入克苏鲁神话。记者范围是 9–30；书里哈维举例写了 41，接口会拒绝。
 
@@ -177,13 +211,19 @@ cd backend
 .venv\Scripts\python.exe scripts\check_rules_core.py
 .venv\Scripts\python.exe scripts\check_occupations.py
 .venv\Scripts\python.exe scripts\check_combat_sanity.py
+.venv\Scripts\python.exe scripts\check_sanity_tables.py
+.venv\Scripts\python.exe scripts\check_autofire_difficulty.py
+.venv\Scripts\python.exe scripts\check_autofire_barrage.py
 .venv\Scripts\python.exe scripts\check_bonus_penalty.py
 .venv\Scripts\python.exe scripts\check_maneuver.py
 .venv\Scripts\python.exe scripts\check_kp.py
 .venv\Scripts\python.exe scripts\check_kp_knowledge.py
 .venv\Scripts\python.exe scripts\check_knowledge.py
 .venv\Scripts\python.exe scripts\check_sessions.py
+.venv\Scripts\python.exe scripts\check_auth.py
+.venv\Scripts\python.exe scripts\check_mysql_chroma.py
 .venv\Scripts\python.exe scripts\check_scenarios.py
+.venv\Scripts\python.exe scripts\check_create_advise.py
 ```
 
 ---
@@ -203,7 +243,7 @@ git -c http.proxy=http://127.0.0.1:7892 -c https.proxy=http://127.0.0.1:7892 pus
 ## 已完成能力（摘要）
 
 - **规则知识库**：`资料/rulebook-text/` + `资料/rulebook-kb/`（守秘人/调查员章节切块）
-- **骨架**：后端健康检查；大厅展示阶段、规则库、向量库未接，以及条文索引是否就绪
+- **骨架**：后端健康检查；大厅展示阶段、规则库，以及条文索引是否就绪。数据库和向量库默认显示未接线
 - **规则最小闭环**：d100、六级技能检定、属性掷骰和派生值
 - **战斗与理智**：近战、射击、护甲、重伤/昏迷/濒死、理智损失和临时疯狂门槛
 - **职业技能点**：本职公式、兴趣点、信用范围、母语与闪避底值。建卡页提交非法点数时展示 400 原因
@@ -211,14 +251,20 @@ git -c http.proxy=http://127.0.0.1:7892 -c https.proxy=http://127.0.0.1:7892 pus
 - **条文检索**：打开「检索」，搜索战技、伤害加值、本职技能或临时疯狂。摘录来自本机章节，不改数值。跑团叙事也会按行动去查同一套章节
 - **本地会话**：大厅可新建、加载、克隆整场、只克隆角色、删除。跑团加载后，结算结果写回生命和理智；保存备注不会加血
 - **原创剧本**：大厅选《雾码头的收据》或《末班广播》，写入会话后到跑团读开场。正文可在「剧本」页阅读。不代替检定
-- **奖励骰与战技**：跑团里技能、射击和战技可以填奖励骰或惩罚骰。战技可选缴械、击倒、抱摔、拖拽。撞落、推出窗外、吸取属性、寡不敌众和持续伤害还没做
-- **界面**：克苏鲁暗色。大厅、建卡、跑团、检索、剧本共用按钮和卡片。没有登录，也没有 MySQL
+- **奖励骰与战技**：跑团里技能、射击和战技可以填奖励骰或惩罚骰。页面上的战技仍是缴械、击倒、抱摔、拖拽。规则接口另外可以结算持续劣势、撞落、推出窗外和吸取属性。持续劣势不扣血。撞落和推出窗外只有同时给出高度和材质才按坠落表扣血。吸取只扣力量、体质、意志、敏捷或外貌
+- **连射、寡不敌众、掩体、表Ⅶ**：净惩罚超过两枚就升难度。寡不敌众只给后续近战一枚奖励骰。寻找掩体和半遮掩已接到规则接口。临时疯狂成功后会给出战斗轮和症状名。默认不展开恐惧和躁狂
+- **表ⅧⅨⅩ**：独处时可以用总结症状。恐惧和躁狂各有 100 条，出目几就是第几条。这些结果不会自动扣生命、删物品，也不会写进角色卡
+- **全自动弹幕**：规则接口可以打一轮全自动或 2 到 3 发的短点射。会分组、浪费换目标的弹药，并在故障后停火。跑团页面还没有这次点射的按钮。半自动连射仍是一发一发地射击
+- **界面**：克苏鲁暗色。大厅、建卡、跑团、检索、剧本共用按钮和卡片。大厅可以登录。不配库时账号仍在本地文件
+- **可选数据库**：MySQL 保存账号和会话，Chroma 保存规则摘录。两个开关默认关着。关着或连不上时，掷骰、登录和检索都还在
+- **本机账号**：用户名和密码写在本地文件里，密码不是明文。退出后 token 作废。别人不能打开你的会话。建卡和检索不用先登录
+- **建卡顾问**：建卡页的「启用建卡顾问（大模型）」默认不勾。勾上之后可以要姓名或一段说明，再决定要不要填进姓名和简介。属性、派生和技能数字仍只来自规则接口
 
 ## 设计原则
 
-- 骰点、伤害和理智损失只由规则引擎产生。玩家检定要先有出目，再判成败。
+- 骰点、伤害、理智损失、临时疯狂的小时、扣轮、症状编号，以及恐惧和躁狂的条目，只由规则引擎产生。玩家检定要先有出目，再判成败。建卡顾问只写中文，不能掷骰，也不能替你提交技能点。
 - 检索只展示本机章节摘录。模型不能靠检索编出新的规则数字。跑团里的摘录同样不能改出目、伤害或理智。
-- 会话只保存状态。把已有角色的生命改高会被拒绝。剧本只提供叙事和场景，不在这里结算。战技成功也不负责加血或另造伤害。
+- 会话只保存状态。把已有角色的生命改高会被拒绝。剧本只提供叙事和场景，不在这里结算。战技成功默认不另造伤害；只有调用方给出坠落高度和材质时才扣生命。会话不会自动记住持续劣势、坠落或被吸取的属性。登录只决定谁能看见哪份会话，不参与掷骰。MySQL 和 Chroma 同样不能产生出目或伤害。
 - 急救可以稳住濒死，不会因此打回去。
 - 旧代码已不在工作区。按规则书章节重写，不要把旧实现整段搬回来。
 - 完成开发任务后必须同时改 `README.md` 与 `AGENT.md`。

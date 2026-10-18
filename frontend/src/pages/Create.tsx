@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useState } from 'react'
 import { useNavigate } from 'react-router-dom'
 import {
+  adviseCreate,
   createSession,
   deriveSheet,
   formulaChoices,
@@ -11,6 +12,8 @@ import {
   slotText,
   statLabel,
   submitSkills,
+  type AdviseKind,
+  type AdviseResult,
   type CharacteristicsResult,
   type DerivedSheet,
   type Occupation,
@@ -40,6 +43,10 @@ export default function Create() {
   const [rows, setRows] = useState<AllocRow[]>([])
   const [sheet, setSheet] = useState<SkillSheet | null>(null)
   const [investigatorName, setInvestigatorName] = useState('未名调查员')
+  const [bio, setBio] = useState('')
+  const [advisor, setAdvisor] = useState(false)
+  const [advisorBusy, setAdvisorBusy] = useState(false)
+  const [advice, setAdvice] = useState<AdviseResult | null>(null)
 
   const stats = rolled?.characteristics ?? null
   const choices = occupation ? formulaChoices(occupation.formula) : []
@@ -163,6 +170,7 @@ export default function Create() {
         occupationId: occupation.id,
         occupationName: occupation.name,
         sheet: result,
+        bio,
         savedAt: new Date().toISOString(),
       }
       sessionStorage.setItem(INVESTIGATOR_KEY, JSON.stringify(draft))
@@ -174,6 +182,56 @@ export default function Create() {
     } finally {
       setBusy(false)
     }
+  }
+
+  async function ask(kind: AdviseKind, stepName?: string) {
+    setError('')
+    setAdvisorBusy(true)
+    try {
+      const result = await adviseCreate({
+        kind,
+        llm: true,
+        era: '1920年代',
+        q: bio,
+        context: {
+          age,
+          name: investigatorName,
+          bio,
+          draft_text: bio || investigatorName,
+          step: stepName,
+          stats: stats ?? undefined,
+          derived,
+          occupation: occupation
+            ? {
+                id: occupation.id,
+                name: occupation.name,
+                formula: occupation.formula,
+                credit: occupation.credit,
+              }
+            : undefined,
+          occupation_pool: occBudget,
+          interest_pool: interestBudget,
+        },
+      })
+      setAdvice(result)
+    } catch (err: unknown) {
+      setError(err instanceof Error ? err.message : '顾问没有返回建议')
+    } finally {
+      setAdvisorBusy(false)
+    }
+  }
+
+  function useAdviceName() {
+    const next = advice?.suggestions[0]
+    if (!next) return
+    setInvestigatorName(next)
+    setNotice('已填入姓名。属性没有改。')
+  }
+
+  function useAdviceBio() {
+    if (!advice?.suggestion) return
+    setBio(advice.suggestion)
+    setNotice('已填入背景。属性和技能数字没有改。')
   }
 
   return (
@@ -204,6 +262,22 @@ export default function Create() {
 
       {error ? <Banner tone="error">{error}</Banner> : null}
       {notice ? <Banner tone="ok">{notice}</Banner> : null}
+      <label className="check">
+        <input
+          type="checkbox"
+          checked={advisor}
+          onChange={(event) => {
+            setAdvisor(event.target.checked)
+            if (!event.target.checked) setAdvice(null)
+          }}
+        />
+        启用建卡顾问（大模型）
+      </label>
+      {advisor ? (
+        <AdviceCard busy={advisorBusy} advice={advice} onUseName={useAdviceName} onUseBio={useAdviceBio} />
+      ) : (
+        <p className="quiet">顾问默认关闭。关闭时不请求大模型。掷骰、派生和技能提交仍只走规则接口。</p>
+      )}
 
       {step === 0 ? (
         <section className="card stack">
@@ -227,6 +301,16 @@ export default function Create() {
             </Button>
           </div>
           {rolled ? <CharacteristicBoard rolled={rolled} /> : <p className="quiet">尚未掷骰。</p>}
+          {advisor ? (
+            <div className="row">
+              <Button tone="secondary" disabled={advisorBusy} onClick={() => void ask('name')}>
+                起名候选
+              </Button>
+              <Button tone="secondary" disabled={advisorBusy} onClick={() => void ask('explain', 'attributes')}>
+                解释属性
+              </Button>
+            </div>
+          ) : null}
           <div className="row">
             <Button
               disabled={!rolled || busy}
@@ -254,6 +338,11 @@ export default function Create() {
             <Button disabled={busy} onClick={() => void derive()}>
               计算派生
             </Button>
+            {advisor ? (
+              <Button tone="secondary" disabled={advisorBusy} onClick={() => void ask('explain', 'derived')}>
+                解释派生
+              </Button>
+            ) : null}
             <Button tone="secondary" onClick={() => setStep(0)}>
               返回属性
             </Button>
@@ -359,6 +448,16 @@ export default function Create() {
                 <Button disabled={busy} onClick={() => void submitAllocation()}>
                   提交技能分配
                 </Button>
+                {advisor ? (
+                  <>
+                    <Button tone="secondary" disabled={advisorBusy} onClick={() => void ask('occupation_suggest')}>
+                      职业建议
+                    </Button>
+                    <Button tone="secondary" disabled={advisorBusy} onClick={() => void ask('occupation_tips')}>
+                      本职点数思路
+                    </Button>
+                  </>
+                ) : null}
                 <Button tone="ghost" onClick={() => setStep(1)}>
                   返回派生
                 </Button>
@@ -398,6 +497,22 @@ export default function Create() {
               </div>
             ))}
           </div>
+          <Field label="背景或简介" hint="只是文案。保存会话时放在备注里，不改生命和技能。">
+            <textarea className="input" value={bio} onChange={(event) => setBio(event.target.value)} />
+          </Field>
+          {advisor ? (
+            <div className="row">
+              <Button tone="secondary" disabled={advisorBusy} onClick={() => void ask('backstory')}>
+                背景草稿
+              </Button>
+              <Button tone="secondary" disabled={advisorBusy} onClick={() => void ask('polish')}>
+                润色简介
+              </Button>
+              <Button tone="secondary" disabled={advisorBusy} onClick={() => void ask('scenario_suggest')}>
+                剧本建议
+              </Button>
+            </div>
+          ) : null}
           <div className="row">
             <Button tone="secondary" onClick={() => setStep(2)}>
               返回修改
@@ -411,6 +526,7 @@ export default function Create() {
                 setError('')
                 void createSession({
                   name,
+                  notes: bio.trim() || undefined,
                   investigator: {
                     id: name,
                     name,
@@ -437,6 +553,43 @@ export default function Create() {
           </div>
         </section>
       ) : null}
+    </div>
+  )
+}
+
+function AdviceCard({
+  busy,
+  advice,
+  onUseName,
+  onUseBio,
+}: {
+  busy: boolean
+  advice: AdviseResult | null
+  onUseName: () => void
+  onUseBio: () => void
+}) {
+  if (busy) return <Spinner label="顾问正在写" />
+  if (!advice) return <p className="quiet">打开顾问后，用本步按钮要一段文案。它不会改已经掷出的数字。</p>
+  return (
+    <div className="card stack">
+      <p>{advice.suggestion}</p>
+      {advice.llm_note ? <p className="quiet">{advice.llm_note}</p> : null}
+      {advice.suggestions.length ? <p className="quiet">{advice.suggestions.join('、')}</p> : null}
+      {advice.refs.length ? (
+        <p className="quiet">参考：{advice.refs.map((item) => item.heading).filter(Boolean).join('、')}</p>
+      ) : null}
+      <div className="row">
+        {advice.kind === 'name' && advice.suggestions[0] ? (
+          <Button tone="secondary" onClick={onUseName}>
+            填入姓名
+          </Button>
+        ) : null}
+        {advice.kind === 'backstory' || advice.kind === 'polish' ? (
+          <Button tone="secondary" onClick={onUseBio}>
+            填入背景
+          </Button>
+        ) : null}
+      </div>
     </div>
   )
 }

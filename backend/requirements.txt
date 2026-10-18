@@ -1,4 +1,6 @@
-# 规则引擎与 KP 图。MySQL / Chroma 仍留到后续里程碑。
+# 规则引擎与 KP 图。MySQL / Chroma 是可选后端，默认不安装也能启动。
+# 需要时再装：pip install "PyMySQL>=1.1"
+# 需要时再装：pip install "chromadb>=0.5"
 fastapi>=0.115
 uvicorn[standard]>=0.32
 pydantic>=2.9

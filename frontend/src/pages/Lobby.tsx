@@ -1,24 +1,34 @@
 import { useEffect, useState } from 'react'
 import { Link, useNavigate } from 'react-router-dom'
 import {
+  authToken,
   cloneSession,
   createSession,
+  currentAccount,
   deleteSession,
   getHealth,
   listScenarios,
   listSessions,
+  loginAccount,
+  logoutAccount,
+  registerAccount,
+  subscribeAuth,
   updateSession,
+  type AuthUser,
   type Health,
   type ScenarioSummary,
   type SessionSummary,
 } from '../api/client'
-import { Banner, Button, Skeleton } from '../components/ui'
+import { Banner, Button, Field, Skeleton, TextInput } from '../components/ui'
 import { INVESTIGATOR_KEY } from '../create/model'
 
 export default function Lobby() {
   const [health, setHealth] = useState<Health | null>(null)
   const [error, setError] = useState('')
   const [scenarioId, setScenarioId] = useState<string | null>(null)
+  const [authEpoch, setAuthEpoch] = useState(0)
+
+  useEffect(() => subscribeAuth(() => setAuthEpoch((value) => value + 1)), [])
 
   useEffect(() => {
     let cancelled = false
@@ -65,8 +75,9 @@ export default function Lobby() {
         </Link>
       </div>
 
+      <AccountBar />
       <ScenarioPicker selected={scenarioId} onSelect={setScenarioId} />
-      <SessionsPanel scenarioId={scenarioId} />
+      <SessionsPanel scenarioId={scenarioId} authEpoch={authEpoch} />
 
       <section className="card">
         <h2>服务状态</h2>
@@ -90,6 +101,10 @@ export default function Lobby() {
               <b>
                 {health.llm} / {health.mysql} / {health.chroma}
               </b>
+            </article>
+            <article className="metric">
+              <small>账号</small>
+              <b>{health.auth === 'file' ? '本地文件' : health.auth || '—'}</b>
             </article>
             <article className="metric">
               <small>条文检索</small>
@@ -146,7 +161,115 @@ function ScenarioPicker({ selected, onSelect }: { selected: string | null; onSel
   )
 }
 
-function SessionsPanel({ scenarioId }: { scenarioId: string | null }) {
+function AccountBar() {
+  const [user, setUser] = useState<AuthUser | null>(null)
+  const [ready, setReady] = useState(() => !authToken())
+  const [username, setUsername] = useState('')
+  const [password, setPassword] = useState('')
+  const [error, setError] = useState('')
+  const [busy, setBusy] = useState(false)
+
+  useEffect(() => {
+    let cancelled = false
+    const load = () => {
+      if (!authToken()) {
+        if (!cancelled) {
+          setUser(null)
+          setReady(true)
+        }
+        return
+      }
+      currentAccount()
+        .then((body) => {
+          if (!cancelled) setUser(body.user)
+        })
+        .catch(() => {
+          if (!cancelled) setUser(null)
+        })
+        .finally(() => {
+          if (!cancelled) setReady(true)
+        })
+    }
+    load()
+    const stop = subscribeAuth(load)
+    return () => {
+      cancelled = true
+      stop()
+    }
+  }, [])
+
+  async function enter(register: boolean) {
+    setBusy(true)
+    setError('')
+    try {
+      if (register) await registerAccount(username.trim(), password)
+      await loginAccount(username.trim(), password)
+      setPassword('')
+    } catch (err: unknown) {
+      setError(err instanceof Error ? err.message : '登录失败')
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  if (!ready) {
+    return (
+      <section className="card">
+        <p className="quiet">正在确认登录。</p>
+      </section>
+    )
+  }
+
+  if (user) {
+    return (
+      <section className="card stack">
+        <div className="spread">
+          <h2>已登录 · {user.username}</h2>
+          <Button
+            tone="secondary"
+            disabled={busy}
+            onClick={() => {
+              setBusy(true)
+              void logoutAccount()
+                .catch((err: unknown) => setError(err instanceof Error ? err.message : '退出失败'))
+                .finally(() => setBusy(false))
+            }}
+          >
+            退出
+          </Button>
+        </div>
+        <p className="quiet">下面只列出这个账号的会话。退出后才会再看到没有主人的旧会话。骰点仍然不用登录。</p>
+        {error ? <Banner tone="error">{error}</Banner> : null}
+      </section>
+    )
+  }
+
+  return (
+    <section className="card stack">
+      <h2>本机账号</h2>
+      <p className="quiet">账号存在这台电脑的文件里，还没有接 MySQL。不登录也可以掷骰、建卡和检索，并看到没有主人的旧会话。</p>
+      <div className="form-grid">
+        <Field label="用户名">
+          <TextInput value={username} autoComplete="username" onChange={(event) => setUsername(event.target.value)} />
+        </Field>
+        <Field label="密码" hint="至少 8 位。密码不会明文保存。">
+          <TextInput type="password" value={password} autoComplete="current-password" onChange={(event) => setPassword(event.target.value)} />
+        </Field>
+      </div>
+      <div className="row">
+        <Button disabled={busy} onClick={() => void enter(false)}>
+          登录
+        </Button>
+        <Button tone="secondary" disabled={busy} onClick={() => void enter(true)}>
+          注册
+        </Button>
+      </div>
+      {error ? <Banner tone="error">{error}</Banner> : null}
+    </section>
+  )
+}
+
+function SessionsPanel({ scenarioId, authEpoch }: { scenarioId: string | null; authEpoch: number }) {
   const navigate = useNavigate()
   const [rows, setRows] = useState<SessionSummary[]>([])
   const [titles, setTitles] = useState<Record<string, string>>({})
@@ -181,7 +304,7 @@ function SessionsPanel({ scenarioId }: { scenarioId: string | null }) {
     return () => {
       cancelled = true
     }
-  }, [])
+  }, [authEpoch])
 
   async function run(task: () => Promise<void>) {
     setBusy(true)
@@ -242,12 +365,13 @@ function SessionsPanel({ scenarioId }: { scenarioId: string | null }) {
         </Button>
       </div>
       <p className="quiet">
-        会话存在这台电脑的 JSON 文件里。没有登录，也没有数据库。保存不会把生命改高。
+        会话仍是这台电脑上的 JSON 文件，不是 MySQL。{authToken() ? '当前只显示你的会话。' : '当前只显示没有主人的会话。'}
+        保存不会把生命改高。
         {scenarioId ? ` 当前选中的剧本是 ${titles[scenarioId] ?? scenarioId}。` : ''}
       </p>
       {error ? <Banner tone="error">{error}</Banner> : null}
       {notice ? <Banner tone="ok">{notice}</Banner> : null}
-      {rows.length === 0 ? <p className="empty">还没有会话。</p> : null}
+      {rows.length === 0 ? <p className="empty">{authToken() ? '这个账号还没有会话。' : '还没有无主会话。'}</p> : null}
       {rows.map((row) => (
         <article key={row.id} className="spread">
           <div>

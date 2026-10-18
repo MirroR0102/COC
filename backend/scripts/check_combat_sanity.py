@@ -21,6 +21,7 @@ from app.rules.combat import (  # noqa: E402
     resolve_first_aid,
     resolve_medicine,
     resolve_melee,
+    resolve_seek_cover,
     resolve_shot,
     turn_order,
 )
@@ -174,6 +175,27 @@ def check_shot_waits() -> None:
         queue=[3],
     )
     expect(hit["hit"] is True and hit["damage"] == 13, f"超射程只有大成功贯穿: {hit}")
+    hidden = resolve_shot(person(id="s", shoot=50, auto=False), person(id="t"), roll=None, half_hidden=True)
+    expect(hidden["pending"]["penalty_dice"] == 1 and hidden["pending"]["net"] == -1 and hidden["pending"]["escalations"] == 0, hidden["pending"])
+
+
+def check_cover() -> None:
+    actor = person(id="diver", dodge=50, hp=12, max_hp=12)
+    waiting = resolve_seek_cover(actor, roll=None)
+    expect(waiting["pending"]["kind"] == "寻找掩体" and waiting["pending"]["value"] == 50, waiting)
+    expect(actor["hp"] == 12, "寻找掩体不应改调用方生命")
+    found = resolve_seek_cover(actor, roll=40)
+    expect(found["success"] is True and found["cover_penalty_on_shooter"] is True, found)
+    expect(found["lose_next_attack"] is True and found["lose_all_attacks"] is False and found["attacks_lost"] == 1, found)
+    expect(found["actor"]["hp"] == 12, found["actor"])
+    missed = resolve_seek_cover(actor, roll=90, already_attacked_this_round=True)
+    expect(missed["success"] is False and missed["cover_penalty_on_shooter"] is False and missed["lose_next_attack"] is True, missed)
+    many = resolve_seek_cover(actor, roll=40, attacks_per_round=3)
+    expect(many["lose_all_attacks"] is True and many["attacks_lost"] == 3, many)
+    client = TestClient(app)
+    api = client.post("/api/rules/combat/seek-cover", json={"actor": actor, "roll": 40, "attacks_per_round": 2})
+    body = api.json()
+    expect(api.status_code == 200 and body["lose_all_attacks"] is True and body["actor"]["hp"] == 12, api.text)
 
 
 def check_sanity() -> None:
@@ -189,10 +211,21 @@ def check_sanity() -> None:
     expect(burst["loss"] == 5 and burst["temporary_gate"] is True and burst["indefinite"] is True, f"5 点门槛与一日五分之一: {burst}")
     zero = resolve_sanity(current=3, maximum=99, success="0", failure="1D6", roll=80, queue=[6])
     expect(zero["san"] == 0 and zero["permanent"] is True, "理智归零是永久性疯狂")
-    aware = resolve_insanity_insight(70, 20, queue=[7])
+    aware = resolve_insanity_insight(70, 20, queue=[7, 4, 1])
     expect(aware["temporary_insanity"] is True and aware["hours"] == 7, "智力检定成功才会临时疯狂")
-    suppressed = resolve_insanity_insight(70, 90, queue=[3])
+    expect(aware["bout_rounds"] == 4 and aware["symptom_roll"] == 1 and aware["symptom_id"] == "失忆", aware)
+    expect(aware["needs_phobia_roll"] is False and aware["needs_mania_roll"] is False, aware)
+    fear = resolve_insanity_insight(70, 20, queue=[2, 3, 9])
+    expect(fear["symptom_id"] == "恐惧" and fear["needs_phobia_roll"] is True and "phobia_roll" not in fear, fear)
+    mania = resolve_insanity_insight(70, 20, queue=[2, 10, 10])
+    expect(mania["bout_rounds"] == 10 and mania["symptom_id"] == "躁狂" and mania["needs_mania_roll"] is True, mania)
+    leftover = [3]
+    suppressed = resolve_insanity_insight(70, 90, queue=leftover)
     expect(suppressed["temporary_insanity"] is False and suppressed["suppressed"] is True, "智力检定失败则压抑记忆")
+    expect(suppressed["hours"] is None and suppressed["bout_rounds"] is None and suppressed["symptom_id"] is None, suppressed)
+    expect(leftover == [3], "失败不应消耗扣轮或症状骰")
+    waiting_mind = resolve_insanity_insight(70, None)
+    expect(waiting_mind["pending"]["kind"] == "智力" and waiting_mind["bout_rounds"] is None, waiting_mind)
 
 
 def check_api() -> None:
@@ -232,6 +265,7 @@ def main() -> None:
     check_armor_and_wounds()
     check_dying_and_first_aid()
     check_shot_waits()
+    check_cover()
     check_sanity()
     check_api()
     print("combat sanity ok")
