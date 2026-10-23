@@ -1,8 +1,18 @@
 import { useEffect, useMemo, useRef, useState } from 'react'
 import { Link, useSearchParams } from 'react-router-dom'
 import { act, getScenario, getSession, updateSession, type ActPayload, type GameEvent, type GameSession } from '../api/client'
-import { Banner, Button, Field, NumberStepper, Spinner, TextInput } from '../components/ui'
+import { CheckRow, Choice, Field, Notice, NumberStepper, PageIntro } from '../components/fields'
 import { INVESTIGATOR_KEY } from '../create/model'
+import { Button } from '@/components/ui/button'
+import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card'
+import { Input } from '@/components/ui/input'
+import { Label } from '@/components/ui/label'
+import { ScrollArea } from '@/components/ui/scroll-area'
+import { Separator } from '@/components/ui/separator'
+import { Sheet, SheetContent, SheetHeader, SheetTitle, SheetTrigger } from '@/components/ui/sheet'
+import { Switch } from '@/components/ui/switch'
+import { Tabs, TabsList, TabsTrigger } from '@/components/ui/tabs'
+import { Textarea } from '@/components/ui/textarea'
 
 type Kind = 'skill' | 'melee' | 'shot' | 'maneuver' | 'first_aid' | 'medicine' | 'sanity' | 'insight' | 'talk' | 'wait'
 
@@ -415,36 +425,33 @@ export default function Game() {
   const combatLocked = boutActive && (kind === 'melee' || kind === 'shot' || kind === 'maneuver')
 
   return (
-    <div className="stack">
-      <header className="page-head">
-        <p className="kicker">跑团</p>
-        <h1>行动与掷骰</h1>
-        <p className="lede">
-          先提交行动。若需要你的骰，页面会停住；只有按下「掷骰」才会请引擎掷 d100。叙事只用接口返回的文字。
-          <Link to="/rules"> 查规则</Link>
-        </p>
-      </header>
-      <section className="card stack">
-        <div className="spread">
-          <h2>{sessionId ? sessionName || '当前会话' : '未加载会话'}</h2>
-          <div className="row">
-            <Button tone="secondary" disabled={!sessionId || !scenarioId || busy || waiting} onClick={() => void send({ kind: 'talk', opening: true, llm: false, session_id: sessionId ?? undefined })}>
+    <div className="flex flex-col gap-4">
+      <PageIntro kicker="跑团" title="行动与掷骰">
+        先提交行动。若需要你的骰，页面会停住；只有按下「掷骰」才会请引擎掷 d100。叙事只用接口返回的文字。
+        <Link to="/rules" className="underline-offset-4 hover:underline"> 查规则</Link>
+      </PageIntro>
+      <Card>
+        <CardHeader className="flex-row flex-wrap items-center justify-between gap-3">
+          <CardTitle>{sessionId ? sessionName || '当前会话' : '未加载会话'}</CardTitle>
+          <div className="flex flex-wrap gap-2">
+            <Button variant="secondary" disabled={!sessionId || !scenarioId || busy || waiting} onClick={() => void send({ kind: 'talk', opening: true, llm: false, session_id: sessionId ?? undefined })}>
               读开场
             </Button>
-            <Button tone="secondary" disabled={!sessionId || busy} onClick={() => void saveNotes()}>
+            <Button variant="secondary" disabled={!sessionId || busy} onClick={() => void saveNotes()}>
               保存备注
             </Button>
           </div>
-        </div>
-        <div className="form-grid">
+        </CardHeader>
+        <CardContent className="flex flex-col gap-3">
+        <div className="grid gap-3 sm:grid-cols-2">
           <Field label="名称">
-            <TextInput aria-label="会话名称" value={sessionName} onChange={(event) => setSessionName(event.target.value)} disabled={!sessionId} />
+            <Input aria-label="会话名称" value={sessionName} onChange={(event) => setSessionName(event.target.value)} disabled={!sessionId} />
           </Field>
           <Field label="备注" hint="只记文字。生命、理智和技能点不会从这里改。">
-            <TextInput aria-label="备注" value={notes} onChange={(event) => setNotes(event.target.value)} disabled={!sessionId} />
+            <Input aria-label="备注" value={notes} onChange={(event) => setNotes(event.target.value)} disabled={!sessionId} />
           </Field>
         </div>
-        <p className="quiet">
+        <p className="text-sm text-muted-foreground">
           {scenarioTitle ? `当前剧本：${scenarioTitle}。开场文字来自剧本，不代替检定。` : ''}
           {scenarioMissing ? '会话里记录的剧本已经不在目录中。' : ''}
           {!scenarioTitle && !scenarioMissing ? '未选择剧本，仍可直接行动。' : ''}
@@ -452,24 +459,28 @@ export default function Game() {
             ? ' 提交行动时会带上这个会话。待掷和结算后的生命、理智由规则结果写回。'
             : ' 从大厅加载会话后，这里会带入调查员。登录后只能打开自己的会话。'}
         </p>
-      </section>
-      {error ? <Banner tone="error">{error}</Banner> : null}
-      {prefillNote ? <Banner tone="ok">{prefillNote}</Banner> : null}
-      <div className="grid-2">
-        <section className="card stack">
-          <div className="spread">
-            <h2>行动</h2>
-            {busy ? <Spinner label="等待接口" /> : null}
-          </div>
-          <div className="badges">
-            {KINDS.map((item) => (
-              <button key={item.id} type="button" className="badge" aria-pressed={kind === item.id} onClick={() => setKind(item.id)}>
-                {item.label}
-              </button>
-            ))}
-          </div>
+        </CardContent>
+      </Card>
+      {error ? <Notice tone="error">{error}</Notice> : null}
+      {prefillNote ? <Notice tone="ok">{prefillNote}</Notice> : null}
+      <div className="grid gap-4 lg:grid-cols-2">
+        <Card>
+          <CardHeader className="flex-row items-center justify-between">
+            <CardTitle>行动</CardTitle>
+            {busy ? <span className="text-xs text-muted-foreground">等待接口</span> : null}
+          </CardHeader>
+          <CardContent className="flex flex-col gap-4">
+          <Tabs value={kind} onValueChange={(value) => setKind(value as Kind)}>
+            <TabsList className="h-auto flex-wrap">
+              {KINDS.map((item) => (
+                <TabsTrigger key={item.id} value={item.id}>
+                  {item.label}
+                </TabsTrigger>
+              ))}
+            </TabsList>
+          </Tabs>
           {kind === 'skill' || kind === 'shot' || kind === 'maneuver' ? (
-            <div className="form-grid">
+            <div className="grid gap-3 sm:grid-cols-2">
               <Field label="奖励骰" hint="与惩罚骰一对一抵消。通常不超过两枚。">
                 <NumberStepper label="奖励骰" value={bonusDice} max={2} onChange={setBonusDice} />
               </Field>
@@ -479,73 +490,55 @@ export default function Game() {
             </div>
           ) : null}
           {kind === 'skill' ? (
-            <div className="form-grid">
+            <div className="grid gap-3 sm:grid-cols-2">
               <Field label="技能值" hint="填你角色卡上的总值，成败由引擎判定。">
                 <NumberStepper label="技能值" value={skillValue} max={99} onChange={setSkillValue} />
               </Field>
               <Field label="难度">
-                <select className="input" value={difficulty} onChange={(event) => setDifficulty(event.target.value)}>
-                  <option>常规</option>
-                  <option>困难</option>
-                  <option>极难</option>
-                </select>
+                <Choice label="难度" value={difficulty} onChange={setDifficulty} options={['常规', '困难', '极难'].map((item) => ({ value: item, label: item }))} />
               </Field>
             </div>
           ) : null}
           {kind === 'talk' ? (
             <Field label="说的话">
-              <textarea className="input" value={talk} onChange={(event) => setTalk(event.target.value)} />
+              <Textarea value={talk} onChange={(event) => setTalk(event.target.value)} />
             </Field>
           ) : null}
           {kind === 'sanity' ? (
-            <div className="form-grid">
+            <div className="grid gap-3 sm:grid-cols-2">
               <Field label="当前理智">
                 <NumberStepper label="当前理智" value={sanityNow} max={99} onChange={setSanityNow} />
               </Field>
               <Field label="成功损失" hint="例如 0 或 1">
-                <TextInput value={successLoss} onChange={(event) => setSuccessLoss(event.target.value)} />
+                <Input value={successLoss} onChange={(event) => setSuccessLoss(event.target.value)} />
               </Field>
               <Field label="失败损失" hint="例如 1D6 或 1D4+1">
-                <TextInput value={failureLoss} onChange={(event) => setFailureLoss(event.target.value)} />
+                <Input value={failureLoss} onChange={(event) => setFailureLoss(event.target.value)} />
               </Field>
             </div>
           ) : null}
           {kind === 'insight' ? (
-            <div className="stack">
+            <div className="flex flex-col gap-3">
               <Field label="智力">
                 <NumberStepper label="智力" value={intelligence} max={99} onChange={setIntelligence} />
               </Field>
-              <label className="check">
-                <input type="checkbox" checked={expandTables} onChange={(event) => setExpandTables(event.target.checked)} />
+              <CheckRow checked={expandTables} onChange={setExpandTables}>
                 展开恐惧或躁狂表（默认不展开）
-              </label>
+              </CheckRow>
             </div>
           ) : null}
           {kind === 'maneuver' ? (
-            <div className="stack">
-              <div className="form-grid">
+            <div className="flex flex-col gap-3">
+              <div className="grid gap-3 sm:grid-cols-2">
                 <Field label="效果" hint="缴械、击倒、抱摔和拖拽不另造成伤害。新效果只在你填了对应参数时才结算坠落或吸取。">
-                  <select className="input" value={effect} onChange={(event) => setEffect(event.target.value)}>
-                    {EFFECTS.map((name) => (
-                      <option key={name}>{name}</option>
-                    ))}
-                  </select>
+                  <Choice label="效果" value={effect} onChange={setEffect} options={EFFECTS.map((name) => ({ value: name, label: name }))} />
                 </Field>
                 <Field label="对方回应">
-                  <select className="input" value={response} onChange={(event) => setResponse(event.target.value)}>
-                    <option>反击</option>
-                    <option>闪避</option>
-                    <option>战技</option>
-                    <option>无</option>
-                  </select>
+                  <Choice label="对方回应" value={response} onChange={setResponse} options={['反击', '闪避', '战技', '无'].map((name) => ({ value: name, label: name }))} />
                 </Field>
                 {response === '战技' ? (
                   <Field label="对方的战技" hint="对方若以战技回应，成功时用这个效果，不造成伤害。">
-                    <select className="input" value={defenderEffect} onChange={(event) => setDefenderEffect(event.target.value)}>
-                      {EFFECTS.map((name) => (
-                        <option key={name}>{name}</option>
-                      ))}
-                    </select>
+                    <Choice label="对方的战技" value={defenderEffect} onChange={setDefenderEffect} options={EFFECTS.map((name) => ({ value: name, label: name }))} />
                   </Field>
                 ) : null}
               </div>
@@ -570,23 +563,24 @@ export default function Game() {
             </div>
           ) : null}
           {kind === 'melee' || kind === 'shot' || kind === 'maneuver' || kind === 'first_aid' || kind === 'medicine' ? (
-            <div className="stack">
+            <div className="flex flex-col gap-3">
               {kind === 'melee' ? (
                 <Field label="对方回应">
-                  <select className="input" value={response} onChange={(event) => setResponse(event.target.value)}>
-                    <option>反击</option>
-                    <option>闪避</option>
-                    <option>无</option>
-                  </select>
+                  <Choice label="对方回应" value={response} onChange={setResponse} options={['反击', '闪避', '无'].map((name) => ({ value: name, label: name }))} />
                 </Field>
               ) : null}
               {kind === 'shot' ? (
-                <div className="stack">
+                <div className="flex flex-col gap-3">
                   <Field label="射击方式" hint="半自动是同一目标的多次单发。第 2 发多 1 枚惩罚骰，第 3 发再多 1 枚；净惩罚超过两枚才升难度，由服务端计算。">
-                    <select className="input" value={shotMode} onChange={(event) => setShotMode(event.target.value === 'semiauto' ? 'semiauto' : 'single')}>
-                      <option value="single">单发</option>
-                      <option value="semiauto">手枪连射 / 半自动</option>
-                    </select>
+                    <Choice
+                      label="射击方式"
+                      value={shotMode}
+                      onChange={(value) => setShotMode(value === 'semiauto' ? 'semiauto' : 'single')}
+                      options={[
+                        { value: 'single', label: '单发' },
+                        { value: 'semiauto', label: '手枪连射 / 半自动' },
+                      ]}
+                    />
                   </Field>
                   {shotMode === 'semiauto' ? (
                     <Field label="发数" hint="没有武器表，这里最多 3 发。弹匣不够时，后面的发数不会打出去。">
@@ -594,17 +588,26 @@ export default function Game() {
                     </Field>
                   ) : null}
                   <Field label="射击难度">
-                    <select className="input" value={difficulty} onChange={(event) => setDifficulty(event.target.value)}>
-                      <option>常规</option>
-                      <option>困难</option>
-                      <option>极难</option>
-                    </select>
+                    <Choice label="射击难度" value={difficulty} onChange={setDifficulty} options={['常规', '困难', '极难'].map((item) => ({ value: item, label: item }))} />
                   </Field>
-                  {magazine !== null ? <p className="quiet">当前弹匣 {magazine} 发。这一轮全部结算后才会减少。</p> : null}
+                  {magazine !== null ? <p className="text-sm text-muted-foreground">当前弹匣 {magazine} 发。这一轮全部结算后才会减少。</p> : null}
                 </div>
               ) : null}
-              <PersonFields title="你" person={player} onChange={setPlayer} />
-              <PersonFields title="对方" person={other} onChange={setOther} allowAuto />
+              <Sheet>
+                <SheetTrigger asChild>
+                  <Button type="button" variant="outline">人物：{player.id} 生命 {player.hp} · {other.id} 生命 {other.hp}</Button>
+                </SheetTrigger>
+                <SheetContent className="overflow-y-auto sm:max-w-md">
+                  <SheetHeader>
+                    <SheetTitle>参战人物</SheetTitle>
+                  </SheetHeader>
+                  <div className="flex flex-col gap-4 px-4 pb-6">
+                    <PersonFields title="你" person={player} onChange={setPlayer} />
+                    <Separator />
+                    <PersonFields title="对方" person={other} onChange={setOther} allowAuto />
+                  </div>
+                </SheetContent>
+              </Sheet>
             </div>
           ) : null}
           <SymptomPanel
@@ -623,33 +626,40 @@ export default function Game() {
             maniaImmersed={maniaImmersed}
             onManiaImmersed={setManiaImmersed}
           />
-          <label className="check">
-            <input type="checkbox" checked={llm} onChange={(event) => setLlm(event.target.checked)} />
-            调用模型改写叙事（默认关闭）
-          </label>
+          <div className="flex items-center gap-2">
+            <Switch id="llm-narration" checked={llm} onCheckedChange={setLlm} />
+            <Label htmlFor="llm-narration">调用模型改写叙事（默认关闭）</Label>
+          </div>
           {boutActive ? (
-            <p className="quiet">临时疯狂发作中，本轮无法主动攻击或使用战技。还剩 {boutRounds} 轮。交谈、技能、理智、智力和治疗仍可提交；要减少轮数请选「跳过本轮」。</p>
+            <p className="text-sm text-muted-foreground">临时疯狂发作中，本轮无法主动攻击或使用战技。还剩 {boutRounds} 轮。交谈、技能、理智、智力和治疗仍可提交；要减少轮数请选「跳过本轮」。</p>
           ) : null}
-          <div className="row">
+          <div className="flex flex-wrap gap-2">
             <Button disabled={busy || waiting || combatLocked} onClick={() => void send(payloadFor(false))}>
               {kind === 'wait' ? '跳过本轮' : '提交行动'}
             </Button>
-            <Button tone="secondary" onClick={prefill}>
+            <Button variant="secondary" onClick={prefill}>
               从建卡带入
             </Button>
           </div>
-          {waiting ? <p className="quiet">还有一次掷骰没完成，先处理对话里的按钮。</p> : null}
+          {waiting ? <p className="text-sm text-muted-foreground">还有一次掷骰没完成，先处理记录里的按钮。</p> : null}
           <StatusBoard board={board} />
-        </section>
-        <section className="card stack">
-          <h2>记录</h2>
-          {log.length === 0 ? <p className="empty">还没有行动。提交之后，叙事、出目和生命体征会按时间排在这里。</p> : null}
-          <div className="transcript">
-            {log.map((item) => (
-              <LogCard key={item.id} item={item} busy={busy} onRoll={(pending) => void send(rollPayload(pending), pending.id)} />
-            ))}
-          </div>
-        </section>
+          </CardContent>
+        </Card>
+        <Card>
+          <CardHeader>
+            <CardTitle>记录</CardTitle>
+          </CardHeader>
+          <CardContent>
+          {log.length === 0 ? <p className="text-sm text-muted-foreground">还没有行动。提交之后，叙事、出目和生命体征会按时间排在这里。</p> : null}
+          <ScrollArea className="h-[32rem] pr-3">
+            <div className="flex flex-col gap-3">
+              {log.map((item) => (
+                <LogCard key={item.id} item={item} busy={busy} onRoll={(pending) => void send(rollPayload(pending), pending.id)} />
+              ))}
+            </div>
+          </ScrollArea>
+          </CardContent>
+        </Card>
       </div>
     </div>
   )
@@ -766,7 +776,7 @@ function LogCard({
 }) {
   if (item.type === 'narration') {
     return (
-      <article className="bubble bubble-kp">
+      <article className="space-y-1 rounded-md border border-border p-3 text-sm">
         <header>守秘人</header>
         <p>{item.text}</p>
         <RuleRefs refs={item.refs} />
@@ -776,7 +786,7 @@ function LogCard({
   if (item.type === 'roll') {
     const level = item.data.level
     return (
-      <article className="bubble bubble-roll">
+      <article className="space-y-1 rounded-md border border-border bg-muted/40 p-3 text-sm">
         <header>出目</header>
         <p>
           {String(item.data.kind ?? '检定')} {String(item.data.roll ?? '')}
@@ -791,7 +801,7 @@ function LogCard({
   if (item.type === 'vitals') {
     const people = Array.isArray(item.data.people) ? item.data.people : []
     return (
-      <article className="bubble bubble-vitals">
+      <article className="space-y-1 rounded-md border border-border p-3 text-sm">
         <header>体征</header>
         {people.map((person, index) => {
           const row = person as Record<string, unknown>
@@ -816,7 +826,7 @@ function LogCard({
     )
   }
   return (
-    <article className="bubble bubble-wait">
+    <article className="space-y-2 rounded-md border border-primary/40 p-3 text-sm">
       <header>等待掷骰</header>
       <p>
         {String(item.data.kind ?? '检定')}
@@ -826,7 +836,7 @@ function LogCard({
         {diceNote(item.data) ? ` · ${diceNote(item.data)}` : ''}
         {symptomNote(item.data) ? ` · ${symptomNote(item.data)}` : ''}
       </p>
-      <Button roll waiting={!busy} disabled={busy} onClick={() => onRoll(item)}>
+      <Button size="lg" disabled={busy} onClick={() => onRoll(item)}>
         {busy ? '正在掷' : '掷骰'}
       </Button>
     </article>
@@ -846,14 +856,14 @@ function PersonFields({
 }) {
   const set = (patch: Partial<Person>) => onChange({ ...person, ...patch })
   return (
-    <div className="stack">
-      <h3>{title}</h3>
-      <div className="form-grid">
+    <div className="flex flex-col gap-3">
+      <h3 className="text-sm font-medium">{title}</h3>
+      <div className="grid gap-3 sm:grid-cols-2">
         <Field label="名称">
-          <TextInput value={person.id} onChange={(event) => set({ id: event.target.value })} />
+          <Input value={person.id} onChange={(event) => set({ id: event.target.value })} />
         </Field>
         <Field label="伤害骰">
-          <TextInput value={person.damage} onChange={(event) => set({ damage: event.target.value })} />
+          <Input value={person.damage} onChange={(event) => set({ damage: event.target.value })} />
         </Field>
         <Field label="生命">
           <NumberStepper label={`${title}生命`} value={person.hp} onChange={(hp) => set({ hp })} />
@@ -887,10 +897,9 @@ function PersonFields({
         </Field>
       </div>
       {allowAuto ? (
-        <label className="check">
-          <input type="checkbox" checked={person.auto} onChange={(event) => set({ auto: event.target.checked })} />
+        <CheckRow checked={person.auto} onChange={(auto) => set({ auto })}>
           对方由引擎代掷
-        </label>
+        </CheckRow>
       ) : null}
     </div>
   )
@@ -954,37 +963,32 @@ function SymptomPanel({
   const fear = phobias.map((item) => item.summary || item.id).join('、')
   const mania = manias.map((item) => item.summary || item.id).join('、')
   return (
-    <div className="stack">
+    <div className="flex flex-col gap-2">
       {symptomId || fear || mania ? (
-        <p className="quiet">
+        <p className="text-sm text-muted-foreground">
           {symptomId ? `当前症状：${symptomId}。` : ''}
           {fear ? ` 恐惧：${fear}。` : ''}
           {mania ? ` 躁狂：${mania}。` : ''}
         </p>
       ) : null}
-      <label className="check">
-        <input type="checkbox" checked={underlying} onChange={(event) => onUnderlying(event.target.checked)} />
+      <CheckRow checked={underlying} onChange={onUnderlying}>
         潜在疯狂（只作标记，不是疗程）
-      </label>
+      </CheckRow>
       {showTriggers ? (
-        <div className="stack">
-          <label className="check">
-            <input type="checkbox" checked={facingPhobia} onChange={(event) => onFacingPhobia(event.target.checked)} />
+        <div className="flex flex-col gap-2">
+          <CheckRow checked={facingPhobia} onChange={onFacingPhobia}>
             面对恐惧源
-          </label>
-          <label className="check">
-            <input type="checkbox" checked={fightOrFlee} onChange={(event) => onFightOrFlee(event.target.checked)} />
+          </CheckRow>
+          <CheckRow checked={fightOrFlee} onChange={onFightOrFlee}>
             正在战斗或逃跑（恐惧惩罚不加）
-          </label>
-          <label className="check">
-            <input type="checkbox" checked={facingMania} onChange={(event) => onFacingMania(event.target.checked)} />
+          </CheckRow>
+          <CheckRow checked={facingMania} onChange={onFacingMania}>
             面对躁狂诱因
-          </label>
-          <label className="check">
-            <input type="checkbox" checked={maniaImmersed} onChange={(event) => onManiaImmersed(event.target.checked)} />
+          </CheckRow>
+          <CheckRow checked={maniaImmersed} onChange={onManiaImmersed}>
             已经沉浸于躁狂（躁狂惩罚不加）
-          </label>
-          <p className="quiet">这两条同时触发也只加 1 枚惩罚骰，而且不加在理智检定上。没有对应症状时勾选也不会加骰。</p>
+          </CheckRow>
+          <p className="text-sm text-muted-foreground">这两条同时触发也只加 1 枚惩罚骰，而且不加在理智检定上。没有对应症状时勾选也不会加骰。</p>
         </div>
       ) : null}
     </div>
@@ -1039,7 +1043,7 @@ function StatusBoard({ board }: { board: Record<string, Record<string, unknown>>
   return (
     <div>
       {rows.map(([id, mark]) => (
-        <p key={id} className="quiet">
+        <p key={id} className="text-sm text-muted-foreground">
           {id}
           {statusBits(mark)}
           {drainLine(mark)}
@@ -1089,52 +1093,54 @@ function ManeuverExtras({
   const showDrain = effect === '吸取属性' || defenderEffect === '吸取属性'
   if (!showDisadvantage && !showFall && !showDrain) return null
   return (
-    <div className="stack">
+    <div className="flex flex-col gap-3">
       {showDisadvantage ? (
         <Field label="持续劣势" hint="只记账。这一轮不会自动改成惩罚骰或奖励骰。">
-          <select className="input" value={disadvantageMode} onChange={(event) => onDisadvantage(event.target.value as 'penalty_on_target' | 'bonus_vs_target')}>
-            <option value="penalty_on_target">目标承受 1 惩罚</option>
-            <option value="bonus_vs_target">盟友对该目标 1 奖励</option>
-          </select>
+          <Choice
+            label="持续劣势"
+            value={disadvantageMode}
+            onChange={(value) => onDisadvantage(value as 'penalty_on_target' | 'bonus_vs_target')}
+            options={[
+              { value: 'penalty_on_target', label: '目标承受 1 惩罚' },
+              { value: 'bonus_vs_target', label: '盟友对该目标 1 奖励' },
+            ]}
+          />
         </Field>
       ) : null}
       {showFall ? (
-        <div className="form-grid">
+        <div className="grid gap-3 sm:grid-cols-2">
           <Field label="坠落高度（英尺）" hint="留空则只记状态，不扣生命。高度和材质都要有才会掷坠落。">
-            <TextInput value={fallFeet} onChange={(event) => onFallFeet(event.target.value)} />
+            <Input value={fallFeet} onChange={(event) => onFallFeet(event.target.value)} />
           </Field>
           <Field label="落点">
-            <select className="input" value={fallSurface} onChange={(event) => onFallSurface(event.target.value)}>
-              <option value="">不结算坠落</option>
-              <option>淤泥</option>
-              <option>草地</option>
-              <option>水泥</option>
-            </select>
+            <Choice
+              label="落点"
+              value={fallSurface || 'none'}
+              onChange={(value) => onFallSurface(value === 'none' ? '' : value)}
+              options={[
+                { value: 'none', label: '不结算坠落' },
+                { value: '淤泥', label: '淤泥' },
+                { value: '草地', label: '草地' },
+                { value: '水泥', label: '水泥' },
+              ]}
+            />
           </Field>
         </div>
       ) : null}
       {showDrain ? (
-        <div className="form-grid">
+        <div className="grid gap-3 sm:grid-cols-2">
           <Field label="吸取属性">
-            <select className="input" value={drainChar} onChange={(event) => onDrainChar(event.target.value)}>
-              <option>STR</option>
-              <option>CON</option>
-              <option>POW</option>
-              <option>DEX</option>
-              <option>APP</option>
-            </select>
+            <Choice label="吸取属性" value={drainChar} onChange={onDrainChar} options={['STR', 'CON', 'POW', 'DEX', 'APP'].map((item) => ({ value: item, label: item }))} />
           </Field>
           <Field label="吸取骰" hint="例如 1D10。由规则引擎掷，页面不自己掷。">
-            <TextInput value={drainFormula} onChange={(event) => onDrainFormula(event.target.value)} />
+            <Input value={drainFormula} onChange={(event) => onDrainFormula(event.target.value)} />
           </Field>
-          <label className="check">
-            <input type="checkbox" checked={drainPermanent} onChange={(event) => onDrainPermanent(event.target.checked)} />
+          <CheckRow checked={drainPermanent} onChange={onDrainPermanent}>
             永久吸取
-          </label>
-          <label className="check">
-            <input type="checkbox" checked={opposedPow} onChange={(event) => onOpposedPow(event.target.checked)} />
+          </CheckRow>
+          <CheckRow checked={opposedPow} onChange={onOpposedPow}>
             先做 POW 对抗（出目仍等点击）
-          </label>
+          </CheckRow>
         </div>
       ) : null}
     </div>

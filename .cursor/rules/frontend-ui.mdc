@@ -1,0 +1,40 @@
+---
+description: COC 前端 UI 约定（shadcn + 克苏鲁气质）
+globs: frontend/**/*
+alwaysApply: false
+---
+
+# 前端 UI 约定
+
+## 组件
+
+- 只用 shadcn/ui 与 `frontend/src/components/ui`。
+- 禁止引入 MUI / Ant Design / Chakra 等第二套 UI 库；禁止再造平行 Button/Input 体系。
+
+## 间距 / 色板 / 字号
+
+- 走 Tailwind scale 与 CSS 变量（shadcn theme）；禁止随意魔法数字像素堆砌（确需例外写注释）。
+- 表单：Label + Input / Select / Checkbox / Switch；列表与区块优先 Card；长日志用 ScrollArea。
+
+## 视觉气质（克苏鲁产品界面）
+
+- 目标：少 demo 感、少「AI 随便生成」感，做成克苏鲁气质的产品界面。
+- 色调：深色为主（冷灰 / 墨绿 / 暗赭点缀）。高对比用在正文与主操作。不要彩虹色、霓虹、花哨渐变，也不要用默认亮色 SaaS 蓝。
+- 形态：克制圆角与阴影（偏扁平、轻描边）。标题、正文、辅助分层清楚。卡片不要无意义堆叠。
+- 文案：克制、短句。少营销腔和空洞形容词。
+- 动画：允许淡入淡出、短过渡；只用于关键交互或叙事段落出现。不要处处动，不要弹跳炫技。
+- 背景图可用（`frontend/public/assets/` + Tailwind `bg-*`），必须加遮罩保证文字可读。优先小图或 CSS 氛围，不要塞超大无压缩图。注意素材版权与体积。
+
+## Figma
+
+- 有稿：先读选中 frame，再映射 shadcn。
+- 无稿：按本 rules 用 shadcn 做页。
+
+## 预览
+
+- 使用 Cursor 内置浏览器查看 `http://127.0.0.1:5173`。
+
+## 硬约束（勿破）
+
+- 骰点与数值只在后端；前端禁止 `Math.random` 作出目。
+- 不改后端 API 契约。

@@ -1,11 +1,15 @@
 import { useState } from 'react'
 import { askKnowledge, searchKnowledge, type KnowledgeAsk, type KnowledgeHit } from '../api/client'
-import { Badge, Banner, Button, Field, Spinner, TextInput } from '../components/ui'
+import { CheckRow, Choice, Field, Notice, PageIntro } from '../components/fields'
+import { Badge } from '@/components/ui/badge'
+import { Button } from '@/components/ui/button'
+import { Card, CardContent } from '@/components/ui/card'
+import { Input } from '@/components/ui/input'
 
 const SOURCES = [
-  { id: 'all', label: '全部' },
-  { id: 'keeper', label: '守秘人规则书' },
-  { id: 'investigator', label: '调查员手册' },
+  { value: 'all', label: '全部' },
+  { value: 'keeper', label: '守秘人规则书' },
+  { value: 'investigator', label: '调查员手册' },
 ]
 
 export default function Rules() {
@@ -48,73 +52,69 @@ export default function Rules() {
   }
 
   return (
-    <div className="stack">
-      <header className="page-head">
-        <p className="kicker">检索</p>
-        <h1>规则条文</h1>
-        <p className="lede">从本机的守秘人规则书和调查员手册切块里查找句子。这里不掷骰，也不改生命、理智或技能点。</p>
-      </header>
+    <div className="flex flex-col gap-4">
+      <PageIntro kicker="检索" title="规则条文">
+        从本机的守秘人规则书和调查员手册切块里查找句子。这里不掷骰，也不改生命、理智或技能点。
+      </PageIntro>
 
-      <section className="card stack">
-        <div className="form-grid">
-          <Field label="要查的词" hint="例如伤害加值、本职技能、战技">
-            <TextInput
-              value={query}
-              aria-label="要查的词"
-              onChange={(event) => setQuery(event.target.value)}
-              onKeyDown={(event) => {
-                if (event.key === 'Enter') void runSearch()
-              }}
-            />
-          </Field>
-          <Field label="来源">
-            <select className="input" aria-label="来源" value={source} onChange={(event) => setSource(event.target.value)}>
-              {SOURCES.map((item) => (
-                <option key={item.id} value={item.id}>
-                  {item.label}
-                </option>
-              ))}
-            </select>
-          </Field>
-        </div>
-        <label className="check">
-          <input type="checkbox" checked={useModel} onChange={(event) => setUseModel(event.target.checked)} />
-          用模型根据摘录归纳（默认关闭；没有密钥时不会假装已经调用）
-        </label>
-        <div className="row">
-          <Button onClick={() => void runSearch()} disabled={busy}>
-            {busy ? '检索中' : '检索'}
-          </Button>
-          {busy ? <Spinner label="正在查阅章节" /> : null}
-        </div>
-      </section>
+      <Card>
+        <CardContent className="flex flex-col gap-4">
+          <div className="grid gap-3 sm:grid-cols-2">
+            <Field label="要查的词" hint="例如伤害加值、本职技能、战技">
+              <Input
+                value={query}
+                aria-label="要查的词"
+                onChange={(event) => setQuery(event.target.value)}
+                onKeyDown={(event) => {
+                  if (event.key === 'Enter') void runSearch()
+                }}
+              />
+            </Field>
+            <Field label="来源">
+              <Choice label="来源" value={source} onChange={setSource} options={SOURCES} />
+            </Field>
+          </div>
+          <CheckRow checked={useModel} onChange={setUseModel}>
+            用模型根据摘录归纳（默认关闭；没有密钥时不会假装已经调用）
+          </CheckRow>
+          <div>
+            <Button onClick={() => void runSearch()} disabled={busy}>
+              {busy ? '检索中' : '检索'}
+            </Button>
+          </div>
+        </CardContent>
+      </Card>
 
-      {error ? <Banner tone="error">{error}</Banner> : null}
+      {error ? <Notice tone="error">{error}</Notice> : null}
       {answer ? (
-        <Banner tone={answer.llm_used ? 'ok' : 'warn'}>
+        <Notice tone={answer.llm_used ? 'ok' : 'warn'}>
           {answer.answer}
           {answer.llm_note ? ` ${answer.llm_note}` : ''}
-        </Banner>
+        </Notice>
       ) : null}
 
       {hits && hits.length === 0 && !error ? (
-        <section className="card empty">
-          <p>没有找到对应条文。</p>
-        </section>
+        <Card>
+          <CardContent>
+            <p className="text-sm text-muted-foreground">没有找到对应条文。</p>
+          </CardContent>
+        </Card>
       ) : null}
 
       {hits && hits.length > 0 ? (
-        <div className="stack">
+        <div className="flex flex-col gap-3">
           {hits.map((hit) => (
-            <article key={`${hit.path}-${hit.heading}`} className="card hit">
-              <div className="hit-meta">
-                <Badge>{sourceLabel(hit.source)}</Badge>
-                <strong>{hit.heading || hit.title}</strong>
-              </div>
-              <p className="quiet">{hit.title}</p>
-              <p>{hit.excerpt}</p>
-              <p className="path">{hit.path}</p>
-            </article>
+            <Card key={`${hit.path}-${hit.heading}`}>
+              <CardContent className="flex flex-col gap-2">
+                <div className="flex flex-wrap items-center gap-2">
+                  <Badge variant="secondary">{sourceLabel(hit.source)}</Badge>
+                  <strong>{hit.heading || hit.title}</strong>
+                </div>
+                <p className="text-sm text-muted-foreground">{hit.title}</p>
+                <p className="text-sm">{hit.excerpt}</p>
+                <p className="text-xs text-muted-foreground">{hit.path}</p>
+              </CardContent>
+            </Card>
           ))}
         </div>
       ) : null}
