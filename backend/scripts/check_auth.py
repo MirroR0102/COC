@@ -14,8 +14,6 @@ os.environ["COC_USERS_DIR"] = USERS
 os.environ["COC_SESSIONS_DIR"] = tempfile.mkdtemp(prefix="coc-sessions-")
 os.environ["COC_MYSQL_ENABLED"] = "false"
 os.environ["COC_CHROMA_ENABLED"] = "false"
-os.environ["COC_MYSQL_ENABLED"] = "false"
-os.environ["COC_CHROMA_ENABLED"] = "false"
 
 from fastapi.testclient import TestClient  # noqa: E402
 
@@ -38,7 +36,7 @@ def main() -> None:
     expect(health.status_code == 200, health.text)
     expect(body.get("auth") == "file", body)
     expect(body.get("mysql") == "unwired" and body.get("chroma") == "unwired", body)
-    expect(body.get("stage") == "skeleton", body)
+    expect(body.get("stage") == "playable", body)
 
     rolled = client.post("/api/rules/characteristics", json={})
     expect(rolled.status_code == 200 and "STR" in rolled.text, rolled.text)

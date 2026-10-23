@@ -37,9 +37,11 @@
 
 规则真源 = `资料/rulebook-kb/`（keeper + investigator）。数值结算只走 `backend/app/rules/*`。d100、技能检定、建卡派生值、职业技能点、战斗和理智损失已经落地。KP 图会在玩家出目之后叙事。会话默认是本地 JSON。MySQL 和 Chroma 只有显式打开并且连得上才启用，连不上就退回文件和关键词。剧本是仓库里的原创短篇，只提供开场和场景，不代替检定。
 
-### 当前状态（2026-10-18）
+### 当前状态（2026-10-23）
 
-- **M0 骨架已落地**：FastAPI `127.0.0.1:8000`，React `http://localhost:5173`，`GET /api/health`。健康检查的 `stage` 仍是 `skeleton`。
+
+- **前端 shadcn 重建已落地**：Vite + React 18 + TypeScript + React Router + Tailwind CSS + shadcn/ui。大厅、建卡、剧本、检索、跑团已改用 `frontend/src/components/ui` 与 `fields.tsx`。暗色克苏鲁色板在 `frontend/src/index.css` 的 CSS 变量里。这次只改界面，**不改后端 API**。提示词：`docs/阶段-前端shadcn重建-Cursor提示词.md`。约定：`.cursor/rules/frontend-ui.mdc`。
+- **M0 骨架已落地**：FastAPI `127.0.0.1:8000`，React `http://localhost:5173`，`GET /api/health`。健康检查的 `stage` 是 `playable`，表示主路径可玩。这个标签不随本机是否配置 MySQL 或密钥变化；未接项仍看「未接」。它不作出目依据。
 - **M1 规则侧已落地**：检定、建卡派生、职业技能点、战斗、理智。自检 `scripts/check_rules_core.py`、`scripts/check_occupations.py`、`scripts/check_combat_sanity.py`。
 - **M2 KP 图已落地**：LangGraph。行动若要检定，先 `pending_roll`，玩家提交出目或点掷后才结算并叙事。自检 `scripts/check_kp.py`。
 - **M3 UI 已落地**：大厅读健康检查；建卡向导走属性、派生、职业技能和确认；跑团对话流在 `pending_roll` 后等玩家点「掷骰」。浏览器里走过大厅、合法技能提交、非法点数 400、技能先暂停再出目。
@@ -57,11 +59,11 @@
 - **表ⅧⅨⅩ已落地**：`symptom_table=viii` 是总结症状，没有战斗轮。`expand_tables=true` 时，9 和 10 再查表Ⅸ或表Ⅹ。出目 N 对第 N 条，100 是双零。不自动改生命、物品或角色卡。自检 `scripts/check_sanity_tables.py`。
 - **建卡顾问已落地**：`POST /api/create/advise`。种类是起名、背景、解释、点数思路、职业建议、润色、剧本建议。`llm` 默认 false，只返回固定中文文案；数字只复述请求里已有的 context，或只读职业表和剧本目录。无密钥时 `llm_used=false`，并写明未调用模型。解释和点数思路最多带两条短摘录，规则库打不开也不失败。剧本 id 只来自 `list_scenarios()`，职业 id 只来自 `list_occupations()`。模型文字若声称已加点、已掷骰、给出伤害，或写出目录里没有的 id，就丢掉，仍用模板。不调用 `allocate_skills`，响应里没有技能表。建卡页复选框默认关闭，关闭时不发请求。填入姓名或背景只改文案，备注进会话的 `notes`，不加生命。自检 `scripts/check_create_advise.py`。
 - **轻量登录已落地**：`POST /api/auth/register`、`/login`、`/logout` 和 `GET /api/auth/me`。默认账号和可作废 token 在 `backend/data/users/`（gitignore）。密码只存 PBKDF2 哈希。请求带 `Authorization: Bearer`，前端键名 `coc-auth-token`。默认健康检查 `auth` 为 `file`。建卡、检索和规则掷骰仍可匿名。自检 `scripts/check_auth.py`。
-- **MySQL 与 Chroma 可选已落地**：`COC_MYSQL_ENABLED` 和 `COC_CHROMA_ENABLED` 默认 false。关着时 health 的 `mysql` / `chroma` 是 `unwired`，行为与文件账号、JSON 会话、关键词检索相同。MySQL 打开并且连得上时，`mysql` 为 `ok`，`auth` 为 `mysql`，用户、token 和会话正文进库；会话仍是整份 JSON，隔离和禁改生命不变。连不上时 `mysql` 为 `error`，可带不含密码的 `mysql_error`，业务退回文件，`auth` 仍是 `file`。Chroma 打开并且集合可用时，`chroma` 为 `ok`，`knowledge.backend` 为 `chroma`，分数是 `1/(1+距离)`。失败或未安装时退回关键词，`chroma` 为 `error` 或 `fallback`。不在启动时自动导入。需要时跑 `scripts/migrate_file_to_mysql.py`，开关关着只打印 skip。依赖 PyMySQL、chromadb 不在默认安装里。自检 `scripts/check_mysql_chroma.py`。没有测试库时成功路径 skip，退出码仍是 0。本机可以打开 MySQL 和 DeepSeek；仓库默认仍关闭；库名用 `coc_trpg`。写了 `OPENAI_API_KEY` 时 health 的 `llm` 为 `configured`，没有密钥仍是 `unwired`。`configured` 只表示配置里有密钥，健康检查不会为了显示 ok 去调用模型。密钥和数据库密码只留在 gitignore 的 `.env`。
+- **MySQL 与 Chroma 可选已落地**：`COC_MYSQL_ENABLED` 和 `COC_CHROMA_ENABLED` 默认 false。关着时 health 的 `mysql` / `chroma` 是 `unwired`，行为与文件账号、JSON 会话、关键词检索相同。MySQL 打开并且连得上时，`mysql` 为 `ok`，`auth` 为 `mysql`，用户、token 和会话正文进库；会话仍是整份 JSON，隔离和禁改生命不变。连不上时 `mysql` 为 `error`，可带不含密码的 `mysql_error`，业务退回文件，`auth` 仍是 `file`。Chroma 打开并且集合可用时，`chroma` 为 `ok`，`knowledge.backend` 为 `chroma`，分数是 `1/(1+距离)`。失败或未安装时退回关键词，`chroma` 为 `error` 或 `fallback`。不在启动时自动导入。需要时跑 `scripts/migrate_file_to_mysql.py`，开关关着只打印 skip。依赖 PyMySQL、chromadb 不在默认安装里。自检 `scripts/check_mysql_chroma.py`。没有测试库时成功路径 skip，退出码仍是 0。本机可以打开 MySQL 和 DeepSeek；仓库默认仍关闭；库名用 `coc_trpg`。本机这个库里原来已有别的表，本项目账号写在 `coc_users`，不改原来的 `users`、角色和旧会话。写了 `OPENAI_API_KEY` 时 health 的 `llm` 为 `configured`，没有密钥仍是 `unwired`。`configured` 只表示配置里有密钥，健康检查不会为了显示 ok 去调用模型。密钥和数据库密码只留在 gitignore 的 `.env`。
 - **战技下拉与发作跳过已落地**：跑团页两个战技下拉都有持续劣势、撞落、推出窗外、吸取属性。没选这些效果时，请求体仍和原来的缴械等战技一样。持续劣势可选方向，默认目标承受 1 惩罚；页面不因此自动改后续骰。撞落和推出窗外的高度、材质都空着时只记状态。吸取属性带属性、骰式，永久默认勾上；POW 对抗仍等点击，页面不掷骰。战技 `applied` 之后，会话记下对应人物的状态，以及已经结算的属性变化。`PUT` 仍不能抬高生命或属性。调查员 `bout_rounds` 为正整数时，近战、射击、战技在结算前被拒绝，不产生 `pending_roll`，也不扣轮。`kind=wait` 是「跳过本轮」，只把正整数减 1，不掷骰。`None` 不是发作。交谈、技能、理智、智力和治疗不拦、不扣。自检 `scripts/check_bout_skip.py`。
 - **恐惧与躁狂惩罚已落地**：`symptom_penalty_dice` 不掷骰。潜在疯狂，或正整数战斗轮且症状是恐惧/躁狂，再加人物已有的恐惧症或躁狂症，并且本次声明面对诱因，才加惩罚。战斗或逃跑不加恐惧惩罚；已经沉浸不加躁狂惩罚。两条同时触发仍只加 1 枚，先并入 `penalty_dice`，再走现有净骰、体格惩罚和连射封顶。理智、智力和交谈不加。半自动也先加这 1 枚，再按发累计。结果带 `symptom_penalty` 和原因。展开表或 `kind=phobia` / `mania` 后按 id 追加进会话，同 id 不重复。自检 `scripts/check_symptom_penalty.py`。
 - **半自动连射与弹匣已落地**：`resolve_semiauto` 只打一个目标，第 1/2/3 发的累计惩罚是 0/1/2，再走现有封顶。跑团页可选「手枪连射 / 半自动」，发数 1 到 3。缺一发出目就停在这一发，点一次只掷这一发。调查员有整数 `magazine` 时，单发和半自动在整轮结算后扣减；不够打的后续发数截断。缺这个字段或为 `null` 的旧档不扣弹。`PUT` 可以改弹匣，仍不能抬高生命。全自动还没有跑团行动，它的耗弹仍不写回会话。自检 `scripts/check_semiauto_ammo.py`。
-- **未接**：不定性疯狂疗程。健康检查的 `stage` 仍是 `skeleton`。建卡摘要仍会写浏览器 `sessionStorage`（键 `coc-investigator-draft`），确认页还可以另存为会话。默认叙事是固定句子，结算后可附最多两条短摘录；只有请求里 `llm=true` 且配了密钥，才会让模型改写已经结算的结果。读开场不调用模型，也不检索。建卡顾问默认关闭，打开后也只写文案，不能代替技能提交。
+- **未接**：不定性疯狂疗程。建卡摘要仍会写浏览器 `sessionStorage`（键 `coc-investigator-draft`），确认页还可以另存为会话。默认叙事是固定句子，结算后可附最多两条短摘录；只有请求里 `llm=true` 且配了密钥，才会让模型改写已经结算的结果。读开场不调用模型，也不检索。建卡顾问默认关闭，打开后也只写文案，不能代替技能提交。
 - 本地 `backend/.env` 在清空时备份并放回；规则引擎不靠它出目。
 
 ### 规则真源
@@ -148,7 +150,7 @@
 | 原创剧本 | `backend/scenarios/*.md`、`backend/app/scenarios/loader.py`、`backend/app/api/scenarios.py` |
 | 规则真源 | `资料/rulebook-kb/keeper/03`、`04`、`05`、`06`、`08`；`investigator/04` |
 | 大厅 / 建卡 / 跑团 / 检索 / 剧本 | `frontend/src/pages/{Lobby,Create,Game,Rules,Scenarios}.tsx` |
-| 前端组件与主题 | `frontend/src/components/ui.tsx`、`frontend/src/styles/theme.css` |
+| 前端组件与主题 | `frontend/src/components/ui/`、`frontend/src/components/fields.tsx`、`frontend/src/index.css` |
 | 建卡行模型 | `frontend/src/create/model.ts` |
 | 前端 API | `frontend/src/api/client.ts`（规则请求与 SSE 解析） |
 | 自检 | `backend/scripts/check_skeleton.py`、`check_rules_core.py`、`check_bonus_penalty.py`、`check_autofire_difficulty.py`、`check_autofire_barrage.py`、`check_combat_sanity.py`、`check_sanity_tables.py`、`check_maneuver.py`、`check_bout_skip.py`、`check_symptom_penalty.py`、`check_semiauto_ammo.py`、`check_kp.py`、`check_kp_knowledge.py`、`check_sessions.py`、`check_scenarios.py`、`check_create_advise.py`、`check_auth.py`、`check_mysql_chroma.py` |
@@ -206,7 +208,7 @@ Windows / PowerShell：用 `backend\.venv\Scripts\python.exe`，不要用系统 
 - **职业技能点（2026-10-17）**：本职公式、兴趣点、信用范围、技能上限、母语与闪避底值
 - **M2 KP 图（2026-10-17）**：未掷返回 `pending_roll`，掷后结算再叙事
 - **M3 UI（2026-10-17）**：大厅、建卡四步、跑团行动面板。叙事只展示 SSE 的 `narration` / `roll` / `vitals`
-- **M4 检索（2026-10-17）**：关键词检索章节摘录。`stage` 仍为 `skeleton`，健康检查另报 `knowledge`。叙事在结算后引用最多两条短摘录；待掷不查书
+- **M4 检索（2026-10-17）**：关键词检索章节摘录。健康检查另报 `knowledge`。叙事在结算后引用最多两条短摘录；待掷不查书
 - **轻量存档（2026-10-17）**：JSON 会话。当时还没有账号层。不用 MySQL。`PUT` 不改生命；回合写回只接受引擎体征
 - **剧本选择（2026-10-17）**：两篇原创短篇。大厅写入会话；`opening=true` 只摘开场，不掷骰
 - **奖励骰、惩罚骰与战技（2026-10-17）**：净十位由引擎选取。战技成功只改缴械、倒地、压制或拖拽；撞落等效果明确未实现
@@ -216,7 +218,7 @@ Windows / PowerShell：用 `backend\.venv\Scripts\python.exe`，不要用系统 
 - **表ⅧⅨⅩ（2026-10-18）**：总结症状与当场症状分开编号。恐惧和躁狂各 100 条。默认只做标记，展开后才查百表
 - **建卡顾问（2026-10-18）**：默认关闭。打开后可要姓名、背景、解释、点数思路、职业建议、润色或剧本建议。文案不能代替 `POST /api/rules/skills`
 - **轻量登录（2026-10-18）**：大厅可注册和退出。密码只存哈希。已登录只看见自己的会话；不登录仍可掷骰，并看见无主旧会话
-- **可选 MySQL / Chroma（2026-10-18）**：两个开关默认关闭。MySQL 管账号和会话 JSON；Chroma 管条文摘录。连不上就退回原来的文件和关键词。`stage` 仍是 `skeleton`
+- **可选 MySQL / Chroma（2026-10-18）**：两个开关默认关闭。MySQL 管账号和会话 JSON；Chroma 管条文摘录。连不上就退回原来的文件和关键词。`stage` 不随这两个开关变化
 - **战技下拉与发作跳过（2026-10-23）**：跑团下拉含八种战技。持续劣势只记账，不自动改后续骰。坠落参数不齐不扣血。正整数 `bout_rounds` 拒绝近战、射击和战技，且不扣轮；`wait` 才减 1。表Ⅷ的空值不拦。生效后的状态和吸取结果写入会话，保存按钮不能改回去
 - **恐惧与躁狂惩罚（2026-10-23）**：面对恐惧源且不是战斗或逃跑，或面对躁狂诱因且未沉浸，技能和战斗先加 1 枚惩罚骰。两条一起也只加 1 枚。理智检定不加。展开后的条目留在会话里
 - **半自动连射与弹匣（2026-10-23）**：手枪连射一次声明 1 到 3 发，第 2 发起多惩罚骰。缺出目逐发暂停。整数弹匣在整轮结算后扣减；旧档没有这个字段就不扣。全自动耗弹仍不写回会话
@@ -263,8 +265,8 @@ Windows / PowerShell：用 `backend\.venv\Scripts\python.exe`，不要用系统 
 
 | 方法 | 路径 | 说明 |
 | --- | --- | --- |
-| GET | `/` | 服务名、`stage=skeleton`、文档与健康检查入口 |
-| GET | `/api/health` | `status` / `stage=skeleton`。`llm` 为 `configured`（配置里有密钥）或 `unwired`（没有密钥），不会为了显示 ok 去调用模型。`mysql` 为 `unwired`、`ok` 或 `error`；`chroma` 为 `unwired`、`ok`、`error` 或 `fallback`。默认 `auth=file`，MySQL 用户库连上后为 `mysql`。`knowledge.backend` 为 `keyword` 或 `chroma`。失败时可有 `mysql_error`，不含密码 |
+| GET | `/` | 服务名、`stage=playable`、文档与健康检查入口 |
+| GET | `/api/health` | `status` / `stage=playable`。`llm` 为 `configured`（配置里有密钥）或 `unwired`（没有密钥），不会为了显示 ok 去调用模型。`mysql` 为 `unwired`、`ok` 或 `error`；`chroma` 为 `unwired`、`ok`、`error` 或 `fallback`。默认 `auth=file`，MySQL 用户库连上后为 `mysql`。`knowledge.backend` 为 `keyword` 或 `chroma`。失败时可有 `mysql_error`，不含密码 |
 | POST | `/api/rules/derive` | STR…EDU，可选 `LUCK` 与 `age`。返回半值、五分之一、HP、MP、初始理智、伤害加值、体格、MOV、兴趣点、母语 |
 | POST | `/api/rules/characteristics` | 可选 `seed`、`luck_rolls`（1 或 2）。返回属性骰明细 |
 | POST | `/api/rules/combat/order` | 按敏捷、格斗技能和准备开火排序 |
@@ -309,7 +311,7 @@ Windows / PowerShell：用 `backend\.venv\Scripts\python.exe`，不要用系统 
 | 层 | 现在 | 以后 |
 | --- | --- | --- |
 | HTTP | FastAPI + Uvicorn | 同左 |
-| 前端 | React 18 + Vite + TS + React Router | 同左 |
+| 前端 | Vite + React 18 + TS + React Router + Tailwind + shadcn/ui | 同左 |
 | 规则 | d100、检定、建卡、职业技能点、战斗、理智 | 同左 |
 | 编排 | LangGraph：`play` 结算，`narrate` 只在出目之后 | 同左 |
 | 检索 | 默认关键词。`COC_CHROMA_ENABLED=true` 且集合可用后走 Chroma，失败退回关键词 | 同左 |
@@ -369,10 +371,11 @@ COC/
 │   └── run.py                # uvicorn --reload :8000
 └── frontend/src/
     ├── pages/                # Lobby · Create · Game · Rules · Scenarios
-    ├── components/ui.tsx     # 按钮、输入、步进器、提示
+    ├── components/ui/        # shadcn：按钮、表单、卡片、对话框
+    ├── components/fields.tsx # 页头、步进器、提示等组合
+    ├── index.css             # Tailwind 与暗色 CSS 变量
     ├── create/model.ts       # 本职行；摘要键 coc-investigator-draft
-    ├── api/client.ts         # 规则请求、SSE、条文检索
-    └── styles/theme.css      # 克苏鲁暗色
+    └── api/client.ts         # 规则请求、SSE、条文检索
 ```
 
 ---
@@ -410,7 +413,7 @@ npm.cmd run dev
 .venv\Scripts\python.exe scripts\check_skeleton.py
 ```
 
-通过条件：`GET /` 与 `GET /api/health` 为 200，`stage` 为 `skeleton`，守秘人与调查员规则目录都在。
+通过条件：`GET /` 与 `GET /api/health` 为 200，`stage` 为 `playable`，守秘人与调查员规则目录都在。
 
 规则闭环：
 
@@ -543,7 +546,7 @@ git -c http.proxy=http://127.0.0.1:7892 -c https.proxy=http://127.0.0.1:7892 pus
 
 - 旧实现已删除。不要从 git 历史把整份 `game.py` 或规则引擎贴回来硬修；按 `rulebook-kb` 主源重写。
 - 新规则口径先写进 `app/rules/*` 与 check 脚本，再让叙事引用条文。摘录不能改写已经结算的数字。
-- 前端暗色主题在 `frontend/src/styles/theme.css`。建卡、跑团和剧本用同一套按钮、卡片和提示。页面不掷骰、不算成败。
+- 前端是 Vite + React + Tailwind + shadcn。暗色主题在 `frontend/src/index.css`。建卡、跑团和剧本用同一套 shadcn 组件。界面重建不改 API。页面不掷骰、不算成败。
 - 会话只保存状态。把已有角色的生命改高会被拒绝。剧本只保存 id 和展示用正文，不在存档层重算规则。
 - 用户说「提交」= commit；「上传 / 推送」= push。
 - **做完用户要求 → 改 `AGENT.md` + `README.md` →（若用户要求）再 commit。**

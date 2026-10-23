@@ -37,7 +37,7 @@ def main() -> None:
     body = health.json()
     expect(health.status_code == 200, health.text)
     expect(body.get("mysql") == "unwired" and body.get("chroma") == "unwired", body)
-    expect(body.get("auth") == "file" and body.get("stage") == "skeleton", body)
+    expect(body.get("auth") == "file" and body.get("stage") == "playable", body)
     expect("mysql_error" not in body, body)
     expect((body.get("knowledge") or {}).get("backend") == "keyword", body.get("knowledge"))
 
@@ -83,7 +83,7 @@ def main() -> None:
     expect(chroma_search.status_code == 200 and chroma_search.json()["results"], chroma_search.text)
     chroma_health = client.get("/api/health").json()
     expect(chroma_health.get("chroma") in {"ok", "error", "fallback"}, chroma_health)
-    expect(chroma_health.get("stage") == "skeleton", chroma_health)
+    expect(chroma_health.get("stage") == "playable", chroma_health)
     backend = (chroma_health.get("knowledge") or {}).get("backend")
     expect(backend in {"keyword", "chroma"}, chroma_health.get("knowledge"))
     if chroma_health.get("chroma") != "ok":

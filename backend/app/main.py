@@ -40,7 +40,7 @@ app.include_router(scenarios_router, prefix="/api")
 def root() -> dict:
     return {
         "service": "coc-kp",
-        "stage": "skeleton",
+        "stage": "playable",
         "docs": "/docs",
         "health": "/api/health",
     }

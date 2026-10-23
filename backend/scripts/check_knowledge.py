@@ -47,7 +47,7 @@ def main() -> None:
     health = client.get("/api/health")
     expect(health.status_code == 200, f"health {health.status_code}")
     body = health.json()
-    expect(body.get("stage") == "skeleton", f"stage 被改掉：{body.get('stage')}")
+    expect(body.get("stage") == "playable", f"stage 被改掉：{body.get('stage')}")
     knowledge = body.get("knowledge") or {}
     expect(knowledge.get("ready") is True and knowledge.get("files", 0) >= 28, f"索引未就绪：{knowledge}")
 

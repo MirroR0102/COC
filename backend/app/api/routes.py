@@ -1,4 +1,4 @@
-"""健康检查。stage 仍是 skeleton，便于原有自检；条文索引用 knowledge 字段单独报告。"""
+"""健康检查。stage 是产品阶段标签，不作出目依据；条文索引用 knowledge 字段单独报告。"""
 from fastapi import APIRouter
 
 from app.config import RULEBOOK_KB, get_settings
@@ -20,7 +20,7 @@ def health() -> dict:
     mysql_state, mysql_error = mysql_health()
     payload = {
         "status": "ok",
-        "stage": "skeleton",
+        "stage": "playable",
         "service": "coc-kp",
         "llm": "configured" if get_settings().openai_api_key.strip() else "unwired",
         "mysql": mysql_state,

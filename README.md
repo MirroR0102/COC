@@ -62,12 +62,17 @@
 | 层 | 现在 | 以后 |
 | --- | --- | --- |
 | HTTP | FastAPI | 同左 |
-| 前端 | React 18 + Vite + TS + React Router | 同左 |
+| 前端 | Vite + React 18 + TS + React Router + Tailwind + shadcn/ui | 同左 |
 | 规则 | d100、检定、建卡、职业技能点、战斗、理智 | 同左 |
 | 编排 | LangGraph | 同左 |
 | LLM | 叙事和建卡顾问默认都不调用。有密钥且明确打开时，叙事只改写已结算结果，顾问只写中文文案 | OpenAI 兼容 API（默认 DeepSeek）或 Ollama |
 | 存储 | 默认本地 JSON。打开 `COC_MYSQL_ENABLED` 且连上后，账号和会话改走 MySQL | 同左 |
 | 检索 | 默认关键词。打开 `COC_CHROMA_ENABLED` 且集合可用后走 Chroma，失败退回关键词 | 同左 |
+
+
+## 前端 UI
+
+界面是 **Vite + React 18 + TypeScript + React Router + Tailwind CSS + shadcn/ui**。暗色克苏鲁色板在 `frontend/src/index.css`。组件在 `frontend/src/components/ui`，页内组合在 `fields.tsx`。提示词见 [`docs/阶段-前端shadcn重建-Cursor提示词.md`](docs/阶段-前端shadcn重建-Cursor提示词.md)。这次重建不改变后端 API 与规则引擎。
 
 ## 目录结构
 
@@ -120,10 +125,11 @@ COC/
 │   └── run.py                # http://127.0.0.1:8000
 └── frontend/
     ├── src/pages/            # Lobby · Create · Game · Rules · Scenarios
-    ├── src/components/ui.tsx
+    ├── src/components/ui/    # shadcn 组件
+    ├── src/components/fields.tsx
+    ├── src/index.css         # Tailwind 与暗色变量
     ├── src/create/model.ts   # 临时摘要键 coc-investigator-draft
     ├── src/api/client.ts     # 规则请求与 SSE
-    ├── src/styles/theme.css
     └── vite.config.ts        # /api → :8000
 ```
 
@@ -153,7 +159,7 @@ npm.cmd run dev    # http://localhost:5173
 > 执行策略 Restricted 时必须用 `npm.cmd`，不要用 `npm`。  
 > 8000 端口只能跑一份后端：`netstat -ano | findstr :8000`。
 
-不配库也能跑。`.env` 可以先留空；默认不连接模型，也不连接 MySQL 或 Chroma。要启用时看 `backend/.env.example` 里的开关，并自行安装 PyMySQL 或 chromadb。已有文件可在开关打开后用 `scripts/migrate_file_to_mysql.py` 导入。本机可以打开 MySQL 和 DeepSeek；仓库默认仍关闭；库名用 `coc_trpg`。密钥和数据库密码只留在 gitignore 的 `.env`。
+不配库也能跑。`.env` 可以先留空；默认不连接模型，也不连接 MySQL 或 Chroma。要启用时看 `backend/.env.example` 里的开关，并自行安装 PyMySQL 或 chromadb。已有文件可在开关打开后用 `scripts/migrate_file_to_mysql.py` 导入。本机可以打开 MySQL 和 DeepSeek；仓库默认仍关闭；库名用 `coc_trpg`。本机这个库里原来已有别的表，本项目账号写在 `coc_users`，不改原来的 `users`、角色和旧会话。密钥和数据库密码只留在 gitignore 的 `.env`。
 
 ---
 
@@ -161,8 +167,8 @@ npm.cmd run dev    # http://localhost:5173
 
 | 方法 | 路径 | 说明 |
 | --- | --- | --- |
-| GET | `/` | 服务名与 `stage=skeleton` |
-| GET | `/api/health` | 进程正常，并报告规则库目录和条文索引是否就绪。`stage` 仍是 `skeleton` |
+| GET | `/` | 服务名与 `stage=playable` |
+| GET | `/api/health` | 进程正常，并报告规则库目录和条文索引是否就绪。`stage` 是 `playable`，表示主路径可玩，不随本机是否配置数据库或密钥变化 |
 | POST | `/api/rules/roll` | 掷 d100。可选 `seed`、`bonus_dice`、`penalty_dice` |
 | POST | `/api/rules/check` | 给出技能值和出目，或个位与十位。返回大成功 / 极难 / 困难 / 常规 / 失败 / 大失败 |
 | POST | `/api/rules/derive` | 由属性计算生命、魔法、初始理智、伤害加值、体格、移动等 |
@@ -247,7 +253,7 @@ git -c http.proxy=http://127.0.0.1:7892 -c https.proxy=http://127.0.0.1:7892 pus
 ## 已完成能力（摘要）
 
 - **规则知识库**：`资料/rulebook-text/` + `资料/rulebook-kb/`（守秘人/调查员章节切块）
-- **骨架**：后端健康检查；大厅展示阶段、规则库，以及条文索引是否就绪。数据库和向量库默认显示未接线
+- **骨架**：后端健康检查的阶段是 `playable`；大厅展示阶段、规则库，以及条文索引是否就绪。数据库和向量库默认显示未接线
 - **规则最小闭环**：d100、六级技能检定、属性掷骰和派生值
 - **战斗与理智**：近战、射击、护甲、重伤/昏迷/濒死、理智损失和临时疯狂门槛
 - **职业技能点**：本职公式、兴趣点、信用范围、母语与闪避底值。建卡页提交非法点数时展示 400 原因
@@ -261,9 +267,9 @@ git -c http.proxy=http://127.0.0.1:7892 -c https.proxy=http://127.0.0.1:7892 pus
 - **恐惧与躁狂惩罚**：勾上「面对恐惧源」或「面对躁狂诱因」后，技能、近战、射击和战技会多 1 枚惩罚骰。正在战斗或逃跑、或已经沉浸，就不加对应的那一种。两种一起也只加 1 枚。理智检定不加。页面会写明这枚骰来自症状
 - **半自动连射与弹匣**：射击里可以改成「手枪连射 / 半自动」，一次选 1 到 3 发。第 2 发多 1 枚惩罚骰，第 3 发再多 1 枚；还要再罚时由服务端升难度。每一发单独点「掷骰」。会话上如果有弹匣数字，整轮打完才减少，不够的发数不会打出去。页面会显示剩余。没有弹匣数字的旧会话不扣弹
 - **全自动弹幕**：规则接口可以打一轮全自动或 2 到 3 发的短点射。会分组、浪费换目标的弹药，并在故障后停火。跑团页面还没有这次点射的按钮，因此全自动的耗弹也不会写进会话
-- **界面**：克苏鲁暗色。大厅、建卡、跑团、检索、剧本共用按钮和卡片。大厅可以登录。不配库时账号仍在本地文件
-- **可选数据库**：MySQL 保存账号和会话，Chroma 保存规则摘录。两个开关默认关着。关着或连不上时，掷骰、登录和检索都还在。本机可以打开 MySQL 和 DeepSeek；仓库默认仍关闭；库名用 `coc_trpg`
-- **本机账号**：用户名和密码写在本地文件里，密码不是明文。退出后 token 作废。别人不能打开你的会话。建卡和检索不用先登录
+- **界面**：Vite + React + Tailwind + shadcn 的暗色克苏鲁界面。大厅、建卡、跑团、检索、剧本共用同一套组件。这次只改页面，不改 API。大厅可以登录。不配库时账号仍在本地文件
+- **可选数据库**：MySQL 保存账号和会话，Chroma 保存规则摘录。两个开关默认关着。关着或连不上时，掷骰、登录和检索都还在。本机可以打开 MySQL 和 DeepSeek；仓库默认仍关闭；库名用 `coc_trpg`。本机这个库里原来已有别的表，本项目账号写在 `coc_users`，不改原来的 `users`、角色和旧会话。
+- **本机账号**：默认用户名和密码写在本地文件里，密码不是明文。打开 MySQL 后账号进 `coc_users`。退出后 token 作废。别人不能打开你的会话。建卡和检索不用先登录
 - **建卡顾问**：建卡页的「启用建卡顾问（大模型）」默认不勾。勾上之后可以要姓名或一段说明，再决定要不要填进姓名和简介。属性、派生和技能数字仍只来自规则接口
 
 ## 设计原则

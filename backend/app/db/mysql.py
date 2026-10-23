@@ -1,4 +1,8 @@
-"""可选 MySQL。开关关闭或连不上时，调用方退回文件。密码不写进错误文本。"""
+"""可选 MySQL。开关关闭或连不上时，调用方退回文件。密码不写进错误文本。
+
+本机 coc_trpg.users 已是另一套账号表（整数 id，没有密码列）。
+本项目的账号只写入 coc_users，不改那张表，也不动同库里的角色和旧会话。
+"""
 from __future__ import annotations
 
 import json
@@ -42,7 +46,7 @@ def register_account(username: str, password: str) -> dict:
         with _cursor() as cur:
             cur.execute(
                 """
-                INSERT INTO users (id, username, salt, password_hash, created_at)
+                INSERT INTO coc_users (id, username, salt, password_hash, created_at)
                 VALUES (%s, %s, %s, %s, %s)
                 """,
                 (user_id, name, salt.hex(), digest, created),
@@ -67,7 +71,7 @@ def login_account(username: str, password: str) -> dict:
     try:
         with _cursor() as cur:
             cur.execute(
-                "SELECT id, username, salt, password_hash FROM users WHERE username = %s",
+                "SELECT id, username, salt, password_hash FROM coc_users WHERE username = %s",
                 (name,),
             )
             found = cur.fetchone()
@@ -97,9 +101,9 @@ def user_by_token(token: str) -> dict | None:
         with _cursor() as cur:
             cur.execute(
                 """
-                SELECT users.id, users.username
+                SELECT coc_users.id, coc_users.username
                 FROM tokens
-                JOIN users ON users.id = tokens.user_id
+                JOIN coc_users ON coc_users.id = tokens.user_id
                 WHERE tokens.token = %s
                 """,
                 (text,),
@@ -203,7 +207,7 @@ def import_user_row(user: dict) -> None:
     with _cursor() as cur:
         cur.execute(
             """
-            INSERT INTO users (id, username, salt, password_hash, created_at)
+            INSERT INTO coc_users (id, username, salt, password_hash, created_at)
             VALUES (%s, %s, %s, %s, %s)
             ON DUPLICATE KEY UPDATE
                 username = VALUES(username),
@@ -285,13 +289,13 @@ def _connect():
 def _ensure_schema(connection) -> None:
     statements = (
         """
-        CREATE TABLE IF NOT EXISTS users (
+        CREATE TABLE IF NOT EXISTS coc_users (
             id CHAR(32) NOT NULL PRIMARY KEY,
             username VARCHAR(32) NOT NULL,
             salt VARCHAR(64) NOT NULL,
             password_hash VARCHAR(128) NOT NULL,
             created_at VARCHAR(40) NOT NULL,
-            UNIQUE KEY users_username (username)
+            UNIQUE KEY coc_users_username (username)
         ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4
         """,
         """
