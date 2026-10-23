@@ -11,6 +11,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 from app.config import BACKEND_DIR
+from app.rules.development import add_mark
 from app.scenarios.loader import require_scenario
 
 _LOCK = threading.Lock()
@@ -245,6 +246,33 @@ def _apply_vitals(document: dict, data: dict) -> None:
     san = data.get("san")
     if isinstance(san, int) and not isinstance(san, bool) and san >= 0:
         investigator["san"] = san
+    if "underlying_insanity" in data:
+        investigator["underlying_insanity"] = bool(data.get("underlying_insanity"))
+    if "key_connection" in data:
+        raw_key = data.get("key_connection")
+        investigator["key_connection"] = raw_key.strip() if isinstance(raw_key, str) and raw_key.strip() else None
+    if isinstance(data.get("background_anchor"), str) and data["background_anchor"].strip():
+        investigator["background_anchor"] = data["background_anchor"].strip()
+    lost = data.get("san_lost_today")
+    if isinstance(lost, int) and not isinstance(lost, bool) and lost >= 0:
+        investigator["san_lost_today"] = lost
+    day_start = data.get("san_day_start")
+    if isinstance(day_start, int) and not isinstance(day_start, bool) and day_start >= 0:
+        investigator["san_day_start"] = day_start
+    if "treatment_blocked_next" in data:
+        investigator["treatment_blocked_next"] = bool(data.get("treatment_blocked_next"))
+    if "treatment_care" in data:
+        care = data.get("treatment_care")
+        investigator["treatment_care"] = care.strip() if isinstance(care, str) and care.strip() else None
+    mark = data.get("skill_mark")
+    if isinstance(mark, str) and mark.strip():
+        held = investigator.get("skill_marks")
+        investigator["skill_marks"] = add_mark(held if isinstance(held, list) else [], mark.strip())
+    patch = data.get("skills_patch")
+    if isinstance(patch, list):
+        _apply_skill_patch(investigator, patch)
+    if data.get("clear_skill_marks") is True:
+        investigator["skill_marks"] = []
     left = data.get("magazine_left")
     if isinstance(left, int) and not isinstance(left, bool) and left >= 0:
         investigator["magazine"] = left
@@ -264,6 +292,27 @@ def set_underlying_insanity(session_id: str, value: bool) -> None:
         _write(document)
 
 
+def _apply_skill_patch(investigator: dict, patch: list) -> None:
+    """按名称改已有技能总值。没有对应行时不新建，避免凭空长出技能。"""
+    skills = investigator.get("skills")
+    if not isinstance(skills, list):
+        return
+    for change in patch:
+        if not isinstance(change, dict):
+            continue
+        label = change.get("label")
+        total = change.get("total")
+        if not isinstance(label, str) or not label.strip():
+            continue
+        if isinstance(total, bool) or not isinstance(total, int) or total < 0:
+            continue
+        name = label.strip()
+        for skill in skills:
+            if isinstance(skill, dict) and (skill.get("label") == name or skill.get("name") == name):
+                skill["total"] = total
+                break
+
+
 def _apply_symptoms(investigator: dict, data: dict) -> None:
     """恐惧和躁狂按 id 追加。同 id 不重复。旧档没有这两张表时从空表开始。"""
     if isinstance(data.get("symptom_id"), str) and data["symptom_id"].strip():
@@ -273,6 +322,20 @@ def _apply_symptoms(investigator: dict, data: dict) -> None:
             investigator["symptom_summary"] = summary.strip()
     _append_symptom(investigator, "phobias", data.get("phobia_id"), data.get("phobia_summary"), data.get("phobia_latin"))
     _append_symptom(investigator, "manias", data.get("mania_id"), data.get("mania_summary"), data.get("mania_latin"))
+    _drop_symptom(investigator, "phobias", data.get("remove_phobia_id"))
+    _drop_symptom(investigator, "manias", data.get("remove_mania_id"))
+    if data.get("psycho_relation_broken") is True:
+        investigator["psycho_relation_broken"] = True
+
+
+def _drop_symptom(investigator: dict, key: str, entry_id) -> None:
+    if not isinstance(entry_id, str) or not entry_id.strip():
+        return
+    items = investigator.get(key)
+    if not isinstance(items, list):
+        return
+    name = entry_id.strip()
+    investigator[key] = [item for item in items if not (isinstance(item, dict) and item.get("id") == name)]
 
 
 def _append_symptom(investigator: dict, key: str, entry_id, summary, latin) -> None:
@@ -399,6 +462,25 @@ def _investigator(raw: object) -> dict:
             raise ValueError("bout_rounds 须为非负整数或空")
     if "underlying_insanity" in raw:
         data["underlying_insanity"] = bool(raw.get("underlying_insanity"))
+    if "key_connection" in raw:
+        raw_key = raw.get("key_connection")
+        data["key_connection"] = raw_key.strip() if isinstance(raw_key, str) and raw_key.strip() else None
+    if isinstance(raw.get("background_anchor"), str) and raw["background_anchor"].strip():
+        data["background_anchor"] = raw["background_anchor"].strip()
+    if "treatment_blocked_next" in raw:
+        data["treatment_blocked_next"] = bool(raw.get("treatment_blocked_next"))
+    if isinstance(raw.get("treatment_care"), str) and raw["treatment_care"].strip():
+        data["treatment_care"] = raw["treatment_care"].strip()
+    if isinstance(raw.get("skill_marks"), list):
+        marks: list[str] = []
+        for item in raw["skill_marks"]:
+            if isinstance(item, str):
+                marks = add_mark(marks, item)
+        data["skill_marks"] = marks
+    if "san_day_start" in raw:
+        data["san_day_start"] = _nonneg(raw.get("san_day_start"), "san_day_start")
+    if "san_lost_today" in raw:
+        data["san_lost_today"] = _nonneg(raw.get("san_lost_today"), "san_lost_today")
     if isinstance(raw.get("symptom_id"), str) and raw["symptom_id"].strip():
         data["symptom_id"] = raw["symptom_id"].strip()
     for key in ("phobias", "manias"):

@@ -6,8 +6,11 @@ from pydantic import BaseModel, Field
 
 from app.rules.combat import empty_magazine, note_spent_round, resolve_autofire, resolve_first_aid, resolve_maneuver, resolve_melee, resolve_seek_cover, resolve_semiauto, resolve_shot, turn_order
 from app.rules.creation import derive, roll_characteristics
+from app.rules.development import add_mark, eligible_for_mark, resolve_development_phase
 from app.rules.dice import roll_bonus_penalty, roll_d100, select_bonus_penalty, skill_check
 from app.rules.occupations import allocate_skills, list_occupations
+from app.rules.insanity_treatment import resolve_indefinite_treatment_month
+from app.rules.self_help import resolve_self_help
 from app.rules.sanity import resolve_insanity_insight, resolve_mania_roll, resolve_phobia_roll, resolve_sanity
 from app.rules.symptom_penalty import symptom_penalty_dice
 
@@ -194,6 +197,60 @@ class InsightIn(BaseModel):
     mania_entry: int | None = None
     seed: int | None = None
     queue: list[int] = Field(default_factory=list)
+
+
+class TreatmentIn(BaseModel):
+    care: str
+    current: int = Field(ge=0)
+    maximum: int = Field(default=99, ge=0)
+    treatment_roll: int | None = None
+    asylum_threshold: int = 50
+    psychoanalysis: int | None = None
+    psychoanalysis_roll: int | None = None
+    blocked_this_month: bool = False
+    seed: int | None = None
+    queue: list[int] = Field(default_factory=list)
+
+
+class SelfHelpIn(BaseModel):
+    anchor: str
+    current: int = 0
+    roll: int | None = None
+    queue: list[int] = Field(default_factory=list)
+    seed: int | None = None
+    san_max: int = 99
+    mythos: int | None = None
+    use_key_connection: bool = False
+    key_connection: str | None = None
+    underlying: bool = False
+    new_key_connection: str | None = None
+    promote_to_key_connection: bool = False
+    forbidden: bool = False
+    auto: bool = False
+
+
+class DevelopmentEntryIn(BaseModel):
+    label: str
+    value: int = 0
+    marked: bool = False
+
+
+class DevelopmentIn(BaseModel):
+    entries: list[DevelopmentEntryIn] = Field(default_factory=list)
+    rolls: list[int] | None = None
+    queue: list[int] = Field(default_factory=list)
+    seed: int | None = None
+    san: int = 0
+    san_max: int = 99
+
+
+class MarkIn(BaseModel):
+    skill_label: str
+    success: bool = False
+    net_bonus: int = 0
+    opposed_won: bool = True
+    used_luck: bool = False
+    marks: list[str] = Field(default_factory=list)
 
 
 class SymptomRollIn(BaseModel):
@@ -456,6 +513,70 @@ def sanity_insight(body: InsightIn) -> dict:
         phobia_entry=body.phobia_entry,
         mania_entry=body.mania_entry,
     )
+
+
+@router.post("/rules/sanity/treatment")
+def sanity_treatment(body: TreatmentIn) -> dict:
+    return _call(
+        resolve_indefinite_treatment_month,
+        care=body.care,
+        current_san=body.current,
+        maximum_san=body.maximum,
+        treatment_roll=body.treatment_roll,
+        asylum_threshold=body.asylum_threshold,
+        psychoanalysis=body.psychoanalysis,
+        psychoanalysis_roll=body.psychoanalysis_roll,
+        blocked_this_month=body.blocked_this_month,
+        rng=_rng(body.seed),
+        queue=list(body.queue),
+    )
+
+
+@router.post("/rules/self-help")
+def self_help(body: SelfHelpIn) -> dict:
+    return _call(
+        resolve_self_help,
+        anchor=body.anchor,
+        current_san=body.current,
+        roll=body.roll,
+        rng=_rng(body.seed),
+        queue=list(body.queue),
+        san_max=body.san_max,
+        mythos=body.mythos,
+        use_key_connection=body.use_key_connection,
+        key_connection=body.key_connection,
+        underlying=body.underlying,
+        new_key_connection=body.new_key_connection,
+        promote_to_key_connection=body.promote_to_key_connection,
+        forbidden=body.forbidden,
+        auto=body.auto,
+    )
+
+
+@router.post("/rules/development")
+def development_phase(body: DevelopmentIn) -> dict:
+    return _call(
+        resolve_development_phase,
+        [item.model_dump() for item in body.entries],
+        body.rolls,
+        _rng(body.seed),
+        list(body.queue),
+        san=body.san,
+        san_max=body.san_max,
+    )
+
+
+@router.post("/rules/development/mark")
+def development_mark(body: MarkIn) -> dict:
+    eligible = eligible_for_mark(
+        body.skill_label,
+        success=body.success,
+        net_bonus=body.net_bonus,
+        opposed_won=body.opposed_won,
+        used_luck=body.used_luck,
+    )
+    marks = add_mark(list(body.marks), body.skill_label) if eligible else list(body.marks)
+    return {"eligible": eligible, "marks": marks}
 
 
 @router.post("/rules/sanity/phobia")

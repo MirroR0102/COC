@@ -97,8 +97,32 @@ export type GameEvent = {
   data: Record<string, unknown>
 }
 
+export const ACT_KINDS = [
+  'skill',
+  'melee',
+  'maneuver',
+  'shot',
+  'semiauto',
+  'autofire',
+  'seek_cover',
+  'first_aid',
+  'medicine',
+  'sanity',
+  'insight',
+  'talk',
+  'wait',
+  'treatment',
+  'development',
+  'self_help',
+  'psycho_cure',
+  'phobia',
+  'mania',
+] as const
+
+export type ActKind = (typeof ACT_KINDS)[number]
+
 export type ActPayload = {
-  kind: string
+  kind: ActKind
   click?: boolean
   llm?: boolean
   value?: number
@@ -140,6 +164,38 @@ export type ActPayload = {
   shots?: number
   rolls?: Array<number | null>
   half_hidden?: boolean
+  care?: 'private' | 'asylum'
+  asylum_threshold?: number
+  psychoanalysis?: number
+  psychoanalysis_roll?: number
+  blocked_this_month?: boolean
+  phase?: string
+  treatment_roll?: number
+  san_gain?: number
+  skill_label?: string
+  used_luck?: boolean
+  entries?: Array<{ label: string; value: number; marked?: boolean }>
+  san?: number
+  san_max?: number
+  mode?: 'full_auto' | 'short_burst'
+  burst_size?: number
+  targets?: Array<Record<string, unknown>>
+  bullets_per_target?: number
+  malfunction?: number
+  fault_kind?: string
+  attacks_per_round?: number
+  already_attacked_this_round?: boolean
+  anchor?: string
+  use_key_connection?: boolean
+  key_connection?: string | null
+  mythos?: number
+  new_key_connection?: string
+  promote_to_key_connection?: boolean
+  forbidden?: boolean
+  target_kind?: 'phobia' | 'mania'
+  target_id?: string
+  phobias?: Array<{ id: string; summary?: string }>
+  manias?: Array<{ id: string; summary?: string }>
 }
 
 const STAT_LABEL: Record<string, string> = {
@@ -383,11 +439,19 @@ export type InvestigatorState = {
   through_window?: boolean
   disadvantage_mode?: string
   underlying_insanity?: boolean
+  treatment_blocked_next?: boolean
+  treatment_care?: string | null
+  san_day_start?: number
+  san_lost_today?: number
   symptom_id?: string
   symptom_summary?: string
   phobias?: Array<{ id: string; summary?: string; latin?: string }>
   manias?: Array<{ id: string; summary?: string; latin?: string }>
   magazine?: number | null
+  skill_marks?: string[]
+  key_connection?: string | null
+  background_anchor?: string | null
+  psycho_relation_broken?: boolean
 }
 
 export type GameSession = {
