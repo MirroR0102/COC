@@ -129,6 +129,14 @@ def update_session(session_id: str, patch: dict) -> dict:
             if not isinstance(pending, dict):
                 raise ValueError("pending_roll 必须是对象")
             document["pending_roll"] = pending
+        if "underlying_insanity" in patch:
+            document["investigator"]["underlying_insanity"] = bool(patch.get("underlying_insanity"))
+        if "magazine" in patch:
+            value = patch.get("magazine")
+            if value is None:
+                document["investigator"]["magazine"] = None
+            else:
+                document["investigator"]["magazine"] = _nonneg(value, "magazine")
         if patch.get("investigator") is not None:
             _reject_sheet_edits(document["investigator"], patch["investigator"])
             incoming = patch["investigator"]
@@ -237,6 +245,107 @@ def _apply_vitals(document: dict, data: dict) -> None:
     san = data.get("san")
     if isinstance(san, int) and not isinstance(san, bool) and san >= 0:
         investigator["san"] = san
+    left = data.get("magazine_left")
+    if isinstance(left, int) and not isinstance(left, bool) and left >= 0:
+        investigator["magazine"] = left
+    rounds = data.get("bout_rounds")
+    if isinstance(rounds, int) and not isinstance(rounds, bool) and rounds >= 0:
+        investigator["bout_rounds"] = rounds
+    _apply_symptoms(investigator, data)
+    _apply_combat_status(document, data)
+
+
+def set_underlying_insanity(session_id: str, value: bool) -> None:
+    """只改潜在疯狂标记。不改生命、属性和症状列表。"""
+    with _LOCK:
+        document = get_session(session_id)
+        document["investigator"]["underlying_insanity"] = bool(value)
+        document["updated_at"] = _now()
+        _write(document)
+
+
+def _apply_symptoms(investigator: dict, data: dict) -> None:
+    """恐惧和躁狂按 id 追加。同 id 不重复。旧档没有这两张表时从空表开始。"""
+    if isinstance(data.get("symptom_id"), str) and data["symptom_id"].strip():
+        investigator["symptom_id"] = data["symptom_id"].strip()
+        summary = data.get("symptom_summary")
+        if isinstance(summary, str) and summary.strip():
+            investigator["symptom_summary"] = summary.strip()
+    _append_symptom(investigator, "phobias", data.get("phobia_id"), data.get("phobia_summary"), data.get("phobia_latin"))
+    _append_symptom(investigator, "manias", data.get("mania_id"), data.get("mania_summary"), data.get("mania_latin"))
+
+
+def _append_symptom(investigator: dict, key: str, entry_id, summary, latin) -> None:
+    if not isinstance(entry_id, str) or not entry_id.strip():
+        return
+    items = investigator.get(key)
+    if not isinstance(items, list):
+        items = []
+        investigator[key] = items
+    name = entry_id.strip()
+    for item in items:
+        if isinstance(item, dict) and item.get("id") == name:
+            return
+    entry = {"id": name, "summary": summary.strip() if isinstance(summary, str) and summary.strip() else name}
+    if isinstance(latin, str) and latin.strip():
+        entry["latin"] = latin.strip()
+    items.append(entry)
+
+
+_STATUS_FLAGS = ("disarmed", "prone", "restrained", "moved", "disadvantaged", "knocked_off", "through_window")
+
+
+def _apply_combat_status(document: dict, data: dict) -> None:
+    """只在战技已经 applied 时记下状态。未带这些字段的旧档保持原样。"""
+    maneuver = data.get("maneuver") if isinstance(data.get("maneuver"), dict) else None
+    if not maneuver or maneuver.get("applied") is not True:
+        return
+    people = data.get("people") if isinstance(data.get("people"), list) else []
+    board = document.get("combat_status")
+    if not isinstance(board, dict):
+        board = {}
+    investigator = document.get("investigator") if isinstance(document.get("investigator"), dict) else {}
+    identity = {str(investigator.get("id") or ""), str(investigator.get("name") or "")}
+    identity.discard("")
+    characteristic = maneuver.get("characteristic")
+    remaining = maneuver.get("remaining")
+    for person in people:
+        if not isinstance(person, dict):
+            continue
+        pid = person.get("id")
+        if not isinstance(pid, str) or not pid.strip():
+            continue
+        current = dict(board.get(pid)) if isinstance(board.get(pid), dict) else {}
+        for key in _STATUS_FLAGS:
+            if person.get(key) is True:
+                current[key] = True
+        mode = person.get("disadvantage_mode")
+        if isinstance(mode, str) and mode:
+            current["disadvantage_mode"] = mode
+        if (
+            isinstance(characteristic, str)
+            and isinstance(remaining, int)
+            and not isinstance(remaining, bool)
+            and person.get(characteristic) == remaining
+        ):
+            current[characteristic] = remaining
+        if not current:
+            continue
+        board[pid] = current
+        if pid not in identity:
+            continue
+        for key in _STATUS_FLAGS:
+            if current.get(key) is True:
+                investigator[key] = True
+        if isinstance(current.get("disadvantage_mode"), str):
+            investigator["disadvantage_mode"] = current["disadvantage_mode"]
+        if isinstance(characteristic, str) and characteristic in current:
+            stats = investigator.get("stats")
+            if not isinstance(stats, dict):
+                stats = {}
+                investigator["stats"] = stats
+            stats[characteristic.upper()] = current[characteristic]
+    document["combat_status"] = board
 
 
 def _vital_summary(data: dict) -> str:
@@ -268,7 +377,7 @@ def _investigator(raw: object) -> dict:
     if hp > max_hp:
         raise ValueError("当前生命不能高于最大生命")
     name = _text(raw.get("name") or "未名调查员", 80) or "未名调查员"
-    return {
+    data = {
         "id": _text(raw.get("id") or name, 80) or name,
         "name": name,
         "age": raw.get("age") if isinstance(raw.get("age"), int) and not isinstance(raw.get("age"), bool) else None,
@@ -280,6 +389,43 @@ def _investigator(raw: object) -> dict:
         "mp": _nonneg(raw.get("mp", 0), "mp"),
         "san": _nonneg(raw.get("san", 0), "san"),
     }
+    if "bout_rounds" in raw:
+        rounds = raw.get("bout_rounds")
+        if rounds is None:
+            data["bout_rounds"] = None
+        elif isinstance(rounds, int) and not isinstance(rounds, bool) and rounds >= 0:
+            data["bout_rounds"] = rounds
+        else:
+            raise ValueError("bout_rounds 须为非负整数或空")
+    if "underlying_insanity" in raw:
+        data["underlying_insanity"] = bool(raw.get("underlying_insanity"))
+    if isinstance(raw.get("symptom_id"), str) and raw["symptom_id"].strip():
+        data["symptom_id"] = raw["symptom_id"].strip()
+    for key in ("phobias", "manias"):
+        if isinstance(raw.get(key), list):
+            data[key] = _clean_symptom_list(raw[key])
+    if "magazine" in raw:
+        value = raw.get("magazine")
+        data["magazine"] = None if value is None else _nonneg(value, "magazine")
+    return data
+
+
+def _clean_symptom_list(items: list) -> list:
+    cleaned = []
+    seen = set()
+    for item in items:
+        if not isinstance(item, dict):
+            continue
+        name = item.get("id") or item.get("name")
+        if not isinstance(name, str) or not name.strip() or name.strip() in seen:
+            continue
+        name = name.strip()
+        seen.add(name)
+        entry = {"id": name, "summary": item["summary"].strip() if isinstance(item.get("summary"), str) and item["summary"].strip() else name}
+        if isinstance(item.get("latin"), str) and item["latin"].strip():
+            entry["latin"] = item["latin"].strip()
+        cleaned.append(entry)
+    return cleaned
 
 
 def _nonneg(value: object, label: str) -> int:

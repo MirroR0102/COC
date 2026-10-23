@@ -12,6 +12,10 @@ if str(BASE) not in sys.path:
 USERS = tempfile.mkdtemp(prefix="coc-users-")
 os.environ["COC_USERS_DIR"] = USERS
 os.environ["COC_SESSIONS_DIR"] = tempfile.mkdtemp(prefix="coc-sessions-")
+os.environ["COC_MYSQL_ENABLED"] = "false"
+os.environ["COC_CHROMA_ENABLED"] = "false"
+os.environ["COC_MYSQL_ENABLED"] = "false"
+os.environ["COC_CHROMA_ENABLED"] = "false"
 
 from fastapi.testclient import TestClient  # noqa: E402
 

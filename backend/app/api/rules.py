@@ -4,11 +4,12 @@ import random
 from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel, Field
 
-from app.rules.combat import resolve_autofire, resolve_first_aid, resolve_maneuver, resolve_melee, resolve_seek_cover, resolve_shot, turn_order
+from app.rules.combat import empty_magazine, note_spent_round, resolve_autofire, resolve_first_aid, resolve_maneuver, resolve_melee, resolve_seek_cover, resolve_semiauto, resolve_shot, turn_order
 from app.rules.creation import derive, roll_characteristics
 from app.rules.dice import roll_bonus_penalty, roll_d100, select_bonus_penalty, skill_check
 from app.rules.occupations import allocate_skills, list_occupations
 from app.rules.sanity import resolve_insanity_insight, resolve_mania_roll, resolve_phobia_roll, resolve_sanity
+from app.rules.symptom_penalty import symptom_penalty_dice
 
 router = APIRouter()
 
@@ -20,7 +21,21 @@ class RollIn(BaseModel):
     queue: list[int] = Field(default_factory=list)
 
 
-class CheckIn(BaseModel):
+class SymptomIn(BaseModel):
+    """缺省全关。旧请求不带这些字段时，惩罚枚数与原来相同。"""
+
+    phobias: list[dict] = Field(default_factory=list)
+    manias: list[dict] = Field(default_factory=list)
+    underlying_insanity: bool = False
+    bout_rounds: int | None = None
+    symptom: str | None = None
+    facing_phobia_trigger: bool = False
+    phobia_fight_or_flee: bool = False
+    facing_mania_trigger: bool = False
+    mania_immersed: bool = False
+
+
+class CheckIn(SymptomIn):
     value: int = Field(ge=0)
     roll: int | None = Field(default=None, ge=1, le=100)
     difficulty: str = "常规"
@@ -48,7 +63,7 @@ class CharacteristicsIn(BaseModel):
     luck_rolls: int = Field(default=1, ge=1, le=2)
 
 
-class MeleeIn(BaseModel):
+class MeleeIn(SymptomIn):
     attacker: dict
     defender: dict
     response: str
@@ -63,7 +78,7 @@ class MeleeIn(BaseModel):
     queue: list[int] = Field(default_factory=list)
 
 
-class ManeuverIn(BaseModel):
+class ManeuverIn(SymptomIn):
     attacker: dict
     defender: dict
     response: str
@@ -89,7 +104,7 @@ class ManeuverIn(BaseModel):
     queue: list[int] = Field(default_factory=list)
 
 
-class ShotIn(BaseModel):
+class ShotIn(SymptomIn):
     attacker: dict
     target: dict
     difficulty: str = "常规"
@@ -98,11 +113,26 @@ class ShotIn(BaseModel):
     penalty_dice: int = Field(default=0, ge=0)
     accumulated_penalty: int = Field(default=0, ge=0)
     half_hidden: bool = False
+    magazine: int | None = Field(default=None, ge=0)
     seed: int | None = None
     queue: list[int] = Field(default_factory=list)
 
 
-class AutofireIn(BaseModel):
+class SemiautoIn(SymptomIn):
+    attacker: dict
+    target: dict
+    shots: int = Field(ge=1, le=3)
+    rolls: list[int | None] | None = None
+    difficulty: str = "常规"
+    bonus_dice: int = Field(default=0, ge=0)
+    penalty_dice: int = Field(default=0, ge=0)
+    half_hidden: bool = False
+    magazine: int | None = Field(default=None, ge=0)
+    seed: int | None = None
+    queue: list[int] = Field(default_factory=list)
+
+
+class AutofireIn(SymptomIn):
     attacker: dict
     targets: list[dict]
     mode: str = "full_auto"
@@ -188,12 +218,38 @@ def roll_percentile(body: RollIn) -> dict:
     return roll_d100(_rng(body.seed))
 
 
+def _symptom_penalty(body, kind: str) -> tuple[int, dict | None]:
+    info = symptom_penalty_dice(
+        phobias=body.phobias,
+        manias=body.manias,
+        underlying_insanity=body.underlying_insanity,
+        bout_rounds=body.bout_rounds,
+        symptom=body.symptom,
+        facing_phobia_trigger=body.facing_phobia_trigger,
+        phobia_fight_or_flee=body.phobia_fight_or_flee,
+        facing_mania_trigger=body.facing_mania_trigger,
+        mania_immersed=body.mania_immersed,
+        kind=kind,
+    )
+    return body.penalty_dice + info["extra_penalty"], info if info["extra_penalty"] else None
+
+
+def _annotate(result: dict, info: dict | None) -> dict:
+    if not info:
+        return result
+    merged = dict(result)
+    merged["symptom_penalty"] = info["symptom_penalty"]
+    merged["symptom_penalty_reasons"] = list(info["reasons"])
+    return merged
+
+
 @router.post("/rules/check")
 def check_skill(body: CheckIn) -> dict:
+    penalty, info = _symptom_penalty(body, "skill")
     if body.ones is not None or body.tens_dice:
-        picked = _call(select_bonus_penalty, body.ones, body.tens_dice, body.bonus_dice, body.penalty_dice)
+        picked = _call(select_bonus_penalty, body.ones, body.tens_dice, body.bonus_dice, penalty)
         checked = _call(skill_check, body.value, picked["roll"], body.difficulty)
-        return {**checked, **picked}
+        return _annotate({**checked, **picked}, info)
     if body.roll is None:
         raise HTTPException(status_code=400, detail="检定需要出目，或个位与十位")
     checked = _call(skill_check, body.value, body.roll, body.difficulty)
@@ -238,7 +294,8 @@ def combat_order(body: OrderIn) -> dict:
 
 @router.post("/rules/combat/melee")
 def combat_melee(body: MeleeIn) -> dict:
-    return _call(
+    penalty, info = _symptom_penalty(body, "melee")
+    return _annotate(_call(
         resolve_melee,
         body.attacker,
         body.defender,
@@ -248,16 +305,17 @@ def combat_melee(body: MeleeIn) -> dict:
         _rng(body.seed),
         list(body.queue),
         bonus_dice=body.bonus_dice,
-        penalty_dice=body.penalty_dice,
+        penalty_dice=penalty,
         defenses_used_this_round=body.defenses_used_this_round,
         defender_attacks_per_round=body.defender_attacks_per_round,
         immune_outnumbered=body.immune_outnumbered,
-    )
+    ), info)
 
 
 @router.post("/rules/combat/maneuver")
 def combat_maneuver(body: ManeuverIn) -> dict:
-    return _call(
+    penalty, info = _symptom_penalty(body, "maneuver")
+    return _annotate(_call(
         resolve_maneuver,
         body.attacker,
         body.defender,
@@ -266,7 +324,7 @@ def combat_maneuver(body: ManeuverIn) -> dict:
         body.attacker_roll,
         body.defender_roll,
         body.bonus_dice,
-        body.penalty_dice,
+        penalty,
         body.defender_effect,
         _rng(body.seed),
         list(body.queue),
@@ -282,12 +340,15 @@ def combat_maneuver(body: ManeuverIn) -> dict:
         opposed_pow=body.opposed_pow,
         attacker_pow_roll=body.attacker_pow_roll,
         defender_pow_roll=body.defender_pow_roll,
-    )
+    ), info)
 
 
 @router.post("/rules/combat/shot")
 def combat_shot(body: ShotIn) -> dict:
-    return _call(
+    penalty, info = _symptom_penalty(body, "shot")
+    if body.magazine == 0:
+        return _annotate(empty_magazine(body.attacker, body.target), info)
+    result = _call(
         resolve_shot,
         body.attacker,
         body.target,
@@ -296,15 +357,36 @@ def combat_shot(body: ShotIn) -> dict:
         _rng(body.seed),
         list(body.queue),
         body.bonus_dice,
-        body.penalty_dice,
+        penalty,
         body.accumulated_penalty,
         body.half_hidden,
     )
+    return _annotate(note_spent_round(result, body.magazine, 1), info)
+
+
+@router.post("/rules/combat/semiauto")
+def combat_semiauto(body: SemiautoIn) -> dict:
+    penalty, info = _symptom_penalty(body, "semiauto")
+    return _annotate(_call(
+        resolve_semiauto,
+        body.attacker,
+        body.target,
+        body.shots,
+        rolls=body.rolls,
+        difficulty=body.difficulty,
+        bonus_dice=body.bonus_dice,
+        penalty_dice=penalty,
+        half_hidden=body.half_hidden,
+        magazine=body.magazine,
+        rng=_rng(body.seed),
+        queue=list(body.queue),
+    ), info)
 
 
 @router.post("/rules/combat/autofire")
 def combat_autofire(body: AutofireIn) -> dict:
-    return _call(
+    penalty, info = _symptom_penalty(body, "autofire")
+    return _annotate(_call(
         resolve_autofire,
         body.attacker,
         body.targets,
@@ -319,8 +401,8 @@ def combat_autofire(body: AutofireIn) -> dict:
         rng=_rng(body.seed),
         queue=list(body.queue),
         bonus_dice=body.bonus_dice,
-        penalty_dice=body.penalty_dice,
-    )
+        penalty_dice=penalty,
+    ), info)
 
 
 @router.post("/rules/combat/seek-cover")

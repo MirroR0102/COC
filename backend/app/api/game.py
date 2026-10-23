@@ -8,7 +8,7 @@ from pydantic import BaseModel, Field
 from app.api.auth import user_from_authorization
 from app.graph.game import run_turn
 from app.scenarios.loader import ScenarioNotFound, opening_text
-from app.sessions.store import SessionDenied, SessionNotFound, apply_engine_events, get_session, require_owner
+from app.sessions.store import SessionDenied, SessionNotFound, apply_engine_events, get_session, require_owner, set_underlying_insanity
 
 router = APIRouter()
 
@@ -53,6 +53,24 @@ class ActIn(BaseModel):
     opposed_pow: bool = False
     attacker_pow_roll: int | None = None
     defender_pow_roll: int | None = None
+    bout_rounds: int | None = None
+    phobias: list[dict] = Field(default_factory=list)
+    manias: list[dict] = Field(default_factory=list)
+    underlying_insanity: bool | None = None
+    symptom: str | None = None
+    facing_phobia_trigger: bool = False
+    phobia_fight_or_flee: bool = False
+    facing_mania_trigger: bool = False
+    mania_immersed: bool = False
+    expand_tables: bool = False
+    phobia_roll: int | None = None
+    mania_roll: int | None = None
+    phobia_entry: int | None = None
+    mania_entry: int | None = None
+    shots: int | None = None
+    rolls: list[int | None] | None = None
+    magazine: int | None = None
+    half_hidden: bool = False
 
 
 @router.post("/game/act")
@@ -86,6 +104,22 @@ def act(body: ActIn, authorization: str | None = Header(default=None)) -> Stream
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
         payload["llm"] = False
+    if document is not None:
+        investigator = document.get("investigator") if isinstance(document.get("investigator"), dict) else {}
+        # 会话里的发作轮和症状覆盖请求体，避免客户端自行清掉。
+        payload["bout_rounds"] = investigator.get("bout_rounds")
+        payload["phobias"] = list(investigator.get("phobias") or [])
+        payload["manias"] = list(investigator.get("manias") or [])
+        payload["symptom"] = investigator.get("symptom_id")
+        if payload.get("underlying_insanity") is None:
+            payload["underlying_insanity"] = bool(investigator.get("underlying_insanity"))
+        else:
+            set_underlying_insanity(session_id, bool(payload["underlying_insanity"]))
+        stored = investigator.get("magazine") if "magazine" in investigator else None
+        if isinstance(stored, int) and not isinstance(stored, bool) and stored >= 0:
+            payload["magazine"] = stored
+        else:
+            payload["magazine"] = None
     try:
         result = run_turn(payload)
     except ValueError as exc:

@@ -122,6 +122,24 @@ export type ActPayload = {
   penalty_dice?: number
   effect?: string
   defender_effect?: string
+  disadvantage_mode?: 'penalty_on_target' | 'bonus_vs_target'
+  fall_feet?: number
+  fall_surface?: string
+  drain_characteristic?: string
+  drain_formula?: string
+  drain_permanent?: boolean
+  opposed_pow?: boolean
+  underlying_insanity?: boolean
+  facing_phobia_trigger?: boolean
+  phobia_fight_or_flee?: boolean
+  facing_mania_trigger?: boolean
+  mania_immersed?: boolean
+  expand_tables?: boolean
+  phobia_entry?: number
+  mania_entry?: number
+  shots?: number
+  rolls?: Array<number | null>
+  half_hidden?: boolean
 }
 
 const STAT_LABEL: Record<string, string> = {
@@ -355,6 +373,21 @@ export type InvestigatorState = {
   max_hp: number
   mp: number
   san: number
+  bout_rounds?: number | null
+  disarmed?: boolean
+  prone?: boolean
+  restrained?: boolean
+  moved?: boolean
+  disadvantaged?: boolean
+  knocked_off?: boolean
+  through_window?: boolean
+  disadvantage_mode?: string
+  underlying_insanity?: boolean
+  symptom_id?: string
+  symptom_summary?: string
+  phobias?: Array<{ id: string; summary?: string; latin?: string }>
+  manias?: Array<{ id: string; summary?: string; latin?: string }>
+  magazine?: number | null
 }
 
 export type GameSession = {
@@ -367,6 +400,7 @@ export type GameSession = {
   investigator: InvestigatorState
   log: Array<{ at: string; event: string; summary: string }>
   pending_roll: Record<string, unknown> | null
+  combat_status?: Record<string, Record<string, unknown>>
 }
 
 export function listSessions(): Promise<{ sessions: SessionSummary[] }> {
@@ -388,7 +422,7 @@ export function createSession(body: {
 
 export function updateSession(
   id: string,
-  body: { name?: string; notes?: string; scenario_id?: string | null; clear_pending?: boolean },
+  body: { name?: string; notes?: string; scenario_id?: string | null; clear_pending?: boolean; underlying_insanity?: boolean; magazine?: number | null },
 ): Promise<GameSession> {
   return request(`/api/sessions/${id}`, body, 'PUT')
 }

@@ -307,6 +307,102 @@ def resolve_shot(
     return _with_shot_dice(hit, capped, half_hidden)
 
 
+def resolve_semiauto(
+    attacker: dict,
+    target: dict,
+    shots: int,
+    *,
+    rolls: list | None = None,
+    difficulty: str = "常规",
+    bonus_dice: int = 0,
+    penalty_dice: int = 0,
+    half_hidden: bool = False,
+    magazine: int | None = None,
+    rng: random.Random | None = None,
+    queue: list[int] | None = None,
+) -> dict:
+    """一轮半自动，只打一个目标。第 i 发（从 0 起）的连射累计惩罚是 i，再交给 resolve_shot。
+
+    不改单发射击在累计惩罚为 0 时的结果。缺任何一发玩家出目就停在这一发，不结算后面的，也不替玩家掷。
+    给了弹匣时，本轮最多打到弹匣里的发数；没给弹匣则不追踪弹药。不做故障表。
+    """
+    declared, fired, truncated = _semiauto_bounds(shots, magazine)
+    shooter = _clone(attacker)
+    person = _clone(target)
+    if fired == 0:
+        empty = empty_magazine(shooter, person)
+        empty.update({"shots": [], "shot_count": 0, "declared": declared, "truncated": True, "reason": "弹匣不足，本轮没有开火"})
+        return empty
+    pool = _pool(queue)
+    aligned = _align_rolls(rolls, fired)
+    settled: list[dict] = []
+    for index in range(fired):
+        roll = aligned[index]
+        if roll is None and shooter.get("auto"):
+            roll = _auto_shot_roll(shooter, difficulty, bonus_dice, penalty_dice + index, rng, pool)
+        shot = resolve_shot(
+            shooter,
+            person,
+            difficulty,
+            roll,
+            rng,
+            pool,
+            bonus_dice,
+            penalty_dice,
+            index,
+            half_hidden,
+        )
+        shot["shot_index"] = index
+        shot["accumulated_penalty"] = index
+        if shot.get("pending"):
+            pending = dict(shot["pending"])
+            pending["shot_index"] = index
+            pending["shots"] = fired
+            pending["declared"] = declared
+            pending["accumulated_penalty"] = index
+            pending["rolls"] = [item["roll"] for item in settled]
+            return {
+                "pending": pending,
+                "shots": settled,
+                "shot_count": len(settled),
+                "declared": declared,
+                "truncated": truncated,
+                "attacker": shooter,
+                "defender": person,
+            }
+        shot["roll"] = roll
+        settled.append(shot)
+        shooter = shot["attacker"]
+        person = shot["defender"]
+    body = {
+        "pending": None,
+        "shots": settled,
+        "shot_count": fired,
+        "declared": declared,
+        "truncated": truncated,
+        "ammo_spent": fired,
+        "attacker": shooter,
+        "defender": person,
+        "hit": any(item.get("hit") for item in settled),
+        "damage": sum(int(item.get("damage") or 0) for item in settled),
+    }
+    if magazine is not None:
+        body["magazine_left"] = _count(magazine, "弹匣") - fired
+    if truncated:
+        body["reason"] = "弹匣不足，后续射击被截断"
+    return body
+
+
+def note_spent_round(result: dict, magazine: int | None, spent: int) -> dict:
+    """单发结算完成后补上耗弹。弹匣为空，或这一发还在待掷时，不改原来的结果。"""
+    if magazine is None or result.get("pending"):
+        return result
+    left = _count(magazine, "弹匣")
+    result["ammo_spent"] = spent
+    result["magazine_left"] = left - spent
+    return result
+
+
 def autofire_burst_capacity(skill: int) -> int:
     """全自动一组弹幕的上限：射击技能的十分之一，向下取整，至少 3 发。短点射不用这个上限。"""
     if isinstance(skill, bool) or not isinstance(skill, int) or skill < 0:
@@ -631,6 +727,55 @@ def _bullet_damage(weapon: str, impale: bool, rng, pool: list[int]) -> int:
     if not impale:
         return _strike_damage(weapon, _ZERO_BONUS, False, "常规成功", allow_extreme=False, extreme_impale=False, rng=rng, queue=pool)
     return _strike_damage(weapon, _ZERO_BONUS, True, "极难成功", allow_extreme=True, extreme_impale=True, rng=rng, queue=pool)
+
+
+def _semiauto_bounds(shots: object, magazine: int | None) -> tuple[int, int, bool]:
+    if isinstance(shots, bool) or not isinstance(shots, int) or shots < 1 or shots > 3:
+        raise ValueError("半自动连射须为 1 到 3 发")
+    if magazine is None:
+        return shots, shots, False
+    left = _count(magazine, "弹匣")
+    fired = min(shots, left)
+    return shots, fired, fired < shots
+
+
+def _align_rolls(rolls: list | None, fired: int) -> list[int | None]:
+    if rolls is None:
+        return [None] * fired
+    if not isinstance(rolls, list):
+        raise ValueError("连射出目须为列表")
+    aligned: list[int | None] = []
+    for item in list(rolls)[:fired]:
+        if item is None:
+            aligned.append(None)
+            continue
+        if isinstance(item, bool) or not isinstance(item, int):
+            raise ValueError("连射出目须为整数")
+        aligned.append(item)
+    while len(aligned) < fired:
+        aligned.append(None)
+    return aligned
+
+
+def _auto_shot_roll(attacker: dict, difficulty: str, bonus_dice: int, penalty_dice: int, rng, pool: list[int]) -> int:
+    capped = cap_penalty_escalate_difficulty(difficulty, bonus_dice, penalty_dice)
+    if capped["net"] == 0:
+        return draw(100, rng, pool)
+    return roll_bonus_penalty(capped["bonus_dice"], capped["penalty_dice"], rng)["roll"]
+
+
+def empty_magazine(attacker: dict, target: dict) -> dict:
+    return {
+        "pending": None,
+        "hit": False,
+        "damage": 0,
+        "truncated": True,
+        "ammo_spent": 0,
+        "magazine_left": 0,
+        "reason": "弹匣不足，本轮没有开火",
+        "attacker": attacker,
+        "defender": target,
+    }
 
 
 def _shot_fields(capped: dict, half_hidden: bool) -> dict:

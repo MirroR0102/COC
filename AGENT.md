@@ -53,12 +53,15 @@
 - **全自动弹幕已落地**：一组上限是射击技能的十分之一，至少 3 发。短点射固定 2 或 3 发。换目标按间距浪费弹药，不改惩罚。常规或困难成功命中一半，极难成功全部命中且前一半贯穿；难度已是极难时极难成功不贯穿。故障后停火，卡壳另掷 1D6。复用上面的惩罚封顶，不改单发射击。自检 `scripts/check_autofire_barrage.py`。
 - **寡不敌众已落地**：本轮闪避或反击次数达到目标每轮攻击次数后，后续近战攻击加 1 枚奖励骰。远程不加。`immune_outnumbered` 为真不加。次数由调用方传入。
 - **掩体已落地**：寻找掩体是闪避检定。成功才让射击者承受 1 枚惩罚；无论成败都失去下一次攻击，每轮多攻则失去全部攻击机会。半遮掩由射击的 `half_hidden` 传入。不改生命，也不做材质护甲。
-- **临时疯狂扣轮与表Ⅶ已落地**：智力检定成功后，引擎在 1D10 小时之后再掷 1D10 战斗轮和 1D10 症状。默认只标记恐惧或躁狂，不展开百表。失败不掷这些骰。战斗轮不会因此自动跳过行动。
+- **临时疯狂扣轮与表Ⅶ已落地**：智力检定成功后，引擎在 1D10 小时之后再掷 1D10 战斗轮和 1D10 症状。默认只标记恐惧或躁狂，不展开百表。失败不掷这些骰。表Ⅶ的正整数战斗轮会拦住主动攻击和战技；表Ⅷ的空战斗轮不拦。
 - **表ⅧⅨⅩ已落地**：`symptom_table=viii` 是总结症状，没有战斗轮。`expand_tables=true` 时，9 和 10 再查表Ⅸ或表Ⅹ。出目 N 对第 N 条，100 是双零。不自动改生命、物品或角色卡。自检 `scripts/check_sanity_tables.py`。
 - **建卡顾问已落地**：`POST /api/create/advise`。种类是起名、背景、解释、点数思路、职业建议、润色、剧本建议。`llm` 默认 false，只返回固定中文文案；数字只复述请求里已有的 context，或只读职业表和剧本目录。无密钥时 `llm_used=false`，并写明未调用模型。解释和点数思路最多带两条短摘录，规则库打不开也不失败。剧本 id 只来自 `list_scenarios()`，职业 id 只来自 `list_occupations()`。模型文字若声称已加点、已掷骰、给出伤害，或写出目录里没有的 id，就丢掉，仍用模板。不调用 `allocate_skills`，响应里没有技能表。建卡页复选框默认关闭，关闭时不发请求。填入姓名或背景只改文案，备注进会话的 `notes`，不加生命。自检 `scripts/check_create_advise.py`。
 - **轻量登录已落地**：`POST /api/auth/register`、`/login`、`/logout` 和 `GET /api/auth/me`。默认账号和可作废 token 在 `backend/data/users/`（gitignore）。密码只存 PBKDF2 哈希。请求带 `Authorization: Bearer`，前端键名 `coc-auth-token`。默认健康检查 `auth` 为 `file`。建卡、检索和规则掷骰仍可匿名。自检 `scripts/check_auth.py`。
-- **MySQL 与 Chroma 可选已落地**：`COC_MYSQL_ENABLED` 和 `COC_CHROMA_ENABLED` 默认 false。关着时 health 的 `mysql` / `chroma` 是 `unwired`，行为与文件账号、JSON 会话、关键词检索相同。MySQL 打开并且连得上时，`mysql` 为 `ok`，`auth` 为 `mysql`，用户、token 和会话正文进库；会话仍是整份 JSON，隔离和禁改生命不变。连不上时 `mysql` 为 `error`，可带不含密码的 `mysql_error`，业务退回文件，`auth` 仍是 `file`。Chroma 打开并且集合可用时，`chroma` 为 `ok`，`knowledge.backend` 为 `chroma`，分数是 `1/(1+距离)`。失败或未安装时退回关键词，`chroma` 为 `error` 或 `fallback`。不在启动时自动导入。需要时跑 `scripts/migrate_file_to_mysql.py`，开关关着只打印 skip。依赖 PyMySQL、chromadb 不在默认安装里。自检 `scripts/check_mysql_chroma.py`。没有测试库时成功路径 skip，退出码仍是 0。
-- **未接**：不定性疯狂疗程。恐惧或躁狂不会自动给战斗加惩罚骰。半自动「每发一个惩罚」没有单独的整轮接口，手枪连射界面也没有。弹匣不自动从会话扣除。持续劣势、撞落和吸取属性不会自动记到下一轮，会话仍只写回生命和理智。跑团页下拉仍是缴械、击倒、抱摔、拖拽。健康检查的 `stage` 仍是 `skeleton`。建卡摘要仍会写浏览器 `sessionStorage`（键 `coc-investigator-draft`），确认页还可以另存为会话。默认叙事是固定句子，结算后可附最多两条短摘录；只有请求里 `llm=true` 且配了密钥，才会让模型改写已经结算的结果。读开场不调用模型，也不检索。建卡顾问默认关闭，打开后也只写文案，不能代替技能提交。
+- **MySQL 与 Chroma 可选已落地**：`COC_MYSQL_ENABLED` 和 `COC_CHROMA_ENABLED` 默认 false。关着时 health 的 `mysql` / `chroma` 是 `unwired`，行为与文件账号、JSON 会话、关键词检索相同。MySQL 打开并且连得上时，`mysql` 为 `ok`，`auth` 为 `mysql`，用户、token 和会话正文进库；会话仍是整份 JSON，隔离和禁改生命不变。连不上时 `mysql` 为 `error`，可带不含密码的 `mysql_error`，业务退回文件，`auth` 仍是 `file`。Chroma 打开并且集合可用时，`chroma` 为 `ok`，`knowledge.backend` 为 `chroma`，分数是 `1/(1+距离)`。失败或未安装时退回关键词，`chroma` 为 `error` 或 `fallback`。不在启动时自动导入。需要时跑 `scripts/migrate_file_to_mysql.py`，开关关着只打印 skip。依赖 PyMySQL、chromadb 不在默认安装里。自检 `scripts/check_mysql_chroma.py`。没有测试库时成功路径 skip，退出码仍是 0。本机可以打开 MySQL 和 DeepSeek；仓库默认仍关闭；库名用 `coc_trpg`。写了 `OPENAI_API_KEY` 时 health 的 `llm` 为 `configured`，没有密钥仍是 `unwired`。`configured` 只表示配置里有密钥，健康检查不会为了显示 ok 去调用模型。密钥和数据库密码只留在 gitignore 的 `.env`。
+- **战技下拉与发作跳过已落地**：跑团页两个战技下拉都有持续劣势、撞落、推出窗外、吸取属性。没选这些效果时，请求体仍和原来的缴械等战技一样。持续劣势可选方向，默认目标承受 1 惩罚；页面不因此自动改后续骰。撞落和推出窗外的高度、材质都空着时只记状态。吸取属性带属性、骰式，永久默认勾上；POW 对抗仍等点击，页面不掷骰。战技 `applied` 之后，会话记下对应人物的状态，以及已经结算的属性变化。`PUT` 仍不能抬高生命或属性。调查员 `bout_rounds` 为正整数时，近战、射击、战技在结算前被拒绝，不产生 `pending_roll`，也不扣轮。`kind=wait` 是「跳过本轮」，只把正整数减 1，不掷骰。`None` 不是发作。交谈、技能、理智、智力和治疗不拦、不扣。自检 `scripts/check_bout_skip.py`。
+- **恐惧与躁狂惩罚已落地**：`symptom_penalty_dice` 不掷骰。潜在疯狂，或正整数战斗轮且症状是恐惧/躁狂，再加人物已有的恐惧症或躁狂症，并且本次声明面对诱因，才加惩罚。战斗或逃跑不加恐惧惩罚；已经沉浸不加躁狂惩罚。两条同时触发仍只加 1 枚，先并入 `penalty_dice`，再走现有净骰、体格惩罚和连射封顶。理智、智力和交谈不加。半自动也先加这 1 枚，再按发累计。结果带 `symptom_penalty` 和原因。展开表或 `kind=phobia` / `mania` 后按 id 追加进会话，同 id 不重复。自检 `scripts/check_symptom_penalty.py`。
+- **半自动连射与弹匣已落地**：`resolve_semiauto` 只打一个目标，第 1/2/3 发的累计惩罚是 0/1/2，再走现有封顶。跑团页可选「手枪连射 / 半自动」，发数 1 到 3。缺一发出目就停在这一发，点一次只掷这一发。调查员有整数 `magazine` 时，单发和半自动在整轮结算后扣减；不够打的后续发数截断。缺这个字段或为 `null` 的旧档不扣弹。`PUT` 可以改弹匣，仍不能抬高生命。全自动还没有跑团行动，它的耗弹仍不写回会话。自检 `scripts/check_semiauto_ammo.py`。
+- **未接**：不定性疯狂疗程。健康检查的 `stage` 仍是 `skeleton`。建卡摘要仍会写浏览器 `sessionStorage`（键 `coc-investigator-draft`），确认页还可以另存为会话。默认叙事是固定句子，结算后可附最多两条短摘录；只有请求里 `llm=true` 且配了密钥，才会让模型改写已经结算的结果。读开场不调用模型，也不检索。建卡顾问默认关闭，打开后也只写文案，不能代替技能提交。
 - 本地 `backend/.env` 在清空时备份并放回；规则引擎不靠它出目。
 
 ### 规则真源
@@ -97,23 +100,23 @@
 - 格斗和射击不写专攻就不能加点。职业只列了「格斗」或「射击」时，可以选多个专攻。其他类属（艺术、科学、外语、生存、驾驶）一条名额对应一个专攻。
 - 哈维例子在信用评级上写了 41 点，但同一章记者的范围是 9–30。引擎跟职业范围，不跟那句举例。
 - 奖励骰与惩罚骰：额外十位。奖励取较低的百分结果，惩罚取较高的。`00` 等于 100，是较差的结果。一枚奖励与一枚惩罚抵消。净惩罚超过 2 枚时封顶为 2，每多出 1 枚把难度升一级：常规、困难、极难、大成功、不可能。已经是不可能则停在不可能和 2 枚惩罚。大成功难度只有出目 01 算成功。不可能难度恒失败，出目 01 仍报告大成功等级。
-- 全自动：声明发数按弹幕分组，每组上限为技能的十分之一且至少 3。可以少打。短点射是武器决定的 2 或 3 发，只有一组。第 n 次攻击检定的累计惩罚是 n-1，再与瞄准、半遮掩等调用方给出的骰一起交给现有的惩罚封顶。换目标每米或每码浪费 1 发，这笔消耗不增加惩罚，也不改变组弹数。成功时一半子弹命中，至少 1 发；极难成功或大成功则全部命中，前一半贯穿。难度已经是极难时，极难成功只命中不贯穿，大成功仍可贯穿。每发单独减护甲。出目大于等于故障值时该组没开火，默认停掉后面的组。卡壳掷 1D6 战斗轮并标记需要修理；哑弹不掷。大失败同时故障时只返回两个标记，不自动选中队友或自己。不做武器总表，不做 60 度几何，不自动装填，不把弹匣写进会话。半自动多次单发仍逐次调用单发射击。
+- 全自动：声明发数按弹幕分组，每组上限为技能的十分之一且至少 3。可以少打。短点射是武器决定的 2 或 3 发，只有一组。第 n 次攻击检定的累计惩罚是 n-1，再与瞄准、半遮掩等调用方给出的骰一起交给现有的惩罚封顶。换目标每米或每码浪费 1 发，这笔消耗不增加惩罚，也不改变组弹数。成功时一半子弹命中，至少 1 发；极难成功或大成功则全部命中，前一半贯穿。难度已经是极难时，极难成功只命中不贯穿，大成功仍可贯穿。每发单独减护甲。出目大于等于故障值时该组没开火，默认停掉后面的组。卡壳掷 1D6 战斗轮并标记需要修理；哑弹不掷。大失败同时故障时只返回两个标记，不自动选中队友或自己。不做武器总表，不做 60 度几何，不自动装填。全自动的规则结果仍只返回本轮耗弹；跑团行动还没有全自动，所以这轮耗弹不写进会话。半自动整轮逐发调用单发射击，第 n 发累计惩罚是 n-1。会话人物有整数 `magazine` 时，单发和半自动在没有待掷的结算后扣减，不够则截断；字段缺失或为 `null` 不追踪。
 - 战技先比体格。发动方体格比目标低 1 级承受 1 枚惩罚骰，低 2 级承受 2 枚，低 3 级或更多则不能发动。体格相同或更高不加惩罚。闪避平手算躲开；反击或战技回击平手算发动方的战技成功。战技成功默认不造成伤害。对方用普通反击取胜时，伤害仍走近战，且反击不取极限伤害。
 - 已实现的战技效果：缴械、击倒、抱摔、拖拽、持续劣势、撞落、推出窗外、吸取属性。持续劣势只记 `disadvantaged` 和方向：`penalty_on_target` 表示目标之后的行动应受 1 枚惩罚骰，`bonus_vs_target` 表示他人对目标应有 1 枚奖励骰；引擎不因此改写后续检定。旧名「持续伤害」映射成持续劣势，原因里注明旧名，不扣生命。撞落记 `knocked_off` 与 `moved`；推出窗外再加 `through_window`。两者都不给坠落参数时伤害为 0。`fall_feet` 与 `fall_surface` 必须同时给出。表Ⅲ按每满 10 英尺一段：淤泥 1D3、草地 1D6、水泥 1D10，多段合成一枚骰式后走现有伤害（含护甲）。不足 10 英尺公式为 `0`。吸取属性只接受 STR、CON、POW、DEX、APP，人物字典用小写键，缺键报错，不改生命，降到 0 只注明归零后果交调用方。`opposed_pow` 时双方做 POW 检定，平手算吸取方取胜，双方失败或不取胜则不扣属性。战技出目未齐时先暂停战技；出目齐了才暂停缺的 POW。`apply_drain` 可单独再扣一次，没有每轮自动吸取，也不写怪物表。未知效果仍是对抗有效、效果未施加。`unsupported` 现为空。寡不敌众不是战技效果，而是其它战斗情况：目标本轮已完成与其攻击次数相同的闪避或反击后，后续近战获得 1 枚奖励骰；射击不加；`immune_outnumbered` 为真不加。脱离近战按书是花费行动，没有单独的逃离检定。
 - 寻找掩体用闪避检定。成功时下一次射击可由调用方传 `half_hidden` 或惩罚骰。无论成败都失去下一次攻击；每轮能攻击多次时失去全部攻击机会。半遮掩是射击者 1 枚惩罚骰，再与连射惩罚一起封顶。不做掩体材质护甲，也不做延迟行动狙杀。
-- 临时疯狂：智力检定成功后，表Ⅶ依次掷 1D10 小时、1D10 战斗轮、1D10 症状。症状为失忆、假性残疾、暴力倾向、偏执、人际依赖、昏厥、逃避行为、竭嘶底里、恐惧、躁狂。表Ⅷ用于独处或在场者同时疯狂，queue 只有小时和症状，`bout_rounds` 为空。表Ⅷ短名是失忆、被窃、遍体鳞伤、暴力倾向、极端信念、重要之人、被收容、逃避行为、恐惧、躁狂；与表Ⅶ同号不同义。9 和 10 仍先给 `needs_phobia_roll` / `needs_mania_roll`。只有 `expand_tables=true` 才掷表Ⅸ或表Ⅹ。百表出目 N 对第 N 条。失败是压抑记忆，不掷后续骰。扣轮不会自动跳过玩家行动。表Ⅷ不自动扣生命或物品，恐惧和躁狂也不写入会话。
+- 临时疯狂：智力检定成功后，表Ⅶ依次掷 1D10 小时、1D10 战斗轮、1D10 症状。症状为失忆、假性残疾、暴力倾向、偏执、人际依赖、昏厥、逃避行为、竭嘶底里、恐惧、躁狂。表Ⅷ用于独处或在场者同时疯狂，queue 只有小时和症状，`bout_rounds` 为空。表Ⅷ短名是失忆、被窃、遍体鳞伤、暴力倾向、极端信念、重要之人、被收容、逃避行为、恐惧、躁狂；与表Ⅶ同号不同义。9 和 10 仍先给 `needs_phobia_roll` / `needs_mania_roll`。只有 `expand_tables=true` 才掷表Ⅸ或表Ⅹ。百表出目 N 对第 N 条。失败是压抑记忆，不掷后续骰。正整数战斗轮拒绝近战、射击、半自动和战技，跳过本轮才减 1。表Ⅷ不自动扣生命或物品。展开后的恐惧和躁狂写入会话。面对恐惧源且不是战斗或逃跑，或面对躁狂诱因且未沉浸时，技能、近战、射击和战技先加最多 1 枚惩罚骰，再走现有封顶。理智检定不加。
 - KP 图先结算再叙事。事件依次可以是 `pending_roll`、`roll`、`vitals`、`narration`、`done`。`narration` 可带 `refs`，每条只是章节名和短摘录。出目前没有 `narration`，也不检索，也不在事件里写成败。不使用 `[[SAN]]` / `[[MOB]]`，数值放在这些事件里。
 - 条文检索只读本地 Markdown，不代替检定。目录、附录、怪物表和模组里的重复词会降权，规则章优先。KP 叙事最多引用两条，检索失败就只说固定句。
 - 示范剧本只提供开场、场景和检定提示。提示不会自动掷骰，也不会规定伤害或理智损失。
 
 ## 硬约束（违反即视为回归）
 
-1. **骰点与数值结算只走** `backend/app/rules/{dice,combat,sanity,sanity_tables,creation,skills,occupations}.py`。禁止 LLM、前端 `Math.random` 或图节点编造出目、伤害、理智损失、技能点、恐惧或躁狂条目。登录、会话和检索不得介入这些数字。默认账号和会话仍是本地文件，检索仍是关键词。只有 `COC_MYSQL_ENABLED` 或 `COC_CHROMA_ENABLED` 显式为真并且连得上，才使用 MySQL 或 Chroma。连不上就退回，不要为了 health 显示 ok 去假装连上。骰点不读这些库。
+1. **骰点与数值结算只走** `backend/app/rules/{dice,combat,sanity,sanity_tables,symptom_penalty,creation,skills,occupations}.py`。禁止 LLM、前端 `Math.random` 或图节点编造出目、伤害、理智损失、技能点、恐惧或躁狂条目。登录、会话和检索不得介入这些数字。默认账号和会话仍是本地文件，检索仍是关键词。只有 `COC_MYSQL_ENABLED` 或 `COC_CHROMA_ENABLED` 显式为真并且连得上，才使用 MySQL 或 Chroma。连不上就退回，不要为了 health 显示 ok 去假装连上。骰点不读这些库。
 2. **玩家骰必须先有出目再结算**：攻击、闪避、反击、战技、射击、弹幕、寻找掩体、急救、医学、理智检定、临时疯狂的智力检定、技能检定，以及吸取属性时非自动一方的 POW，没给出目就只返回 `pending` / `pending_roll`。战技出目先于 POW。点掷是 `click=true`，由引擎按净奖励或净惩罚掷十位；POW 是普通 d100。不是模型编的。出目前 KP 不得叙述成败。
 3. 敌人攻击骰、全部伤害骰、重伤体质检定、濒死体质维持、理智损失骰、临时疯狂的 1D10 小时、1D10 扣轮、表Ⅶ或表Ⅷ症状骰、恐惧和躁狂的 D100、全自动卡壳的 1D6，由引擎掷。弹幕命中发数和贯穿发数也只在规则层计算。
 4. KP 叙事走 `backend/app/graph/game.py` 的 LangGraph。节点是 `play` 然后才是 `narrate`。有 `pending` 时图在 `play` 结束，不进入叙事，也不检索。
 5. 不使用 `[[SAN]]` / `[[MOB]]`。玩家可见的机制信息只在 SSE 事件里：`pending_roll`、`roll`、`vitals`、`narration`、`done`。`narration.refs` 只放章节摘录，不另造出目或数值。
-6. 濒死只做体质维持和急救/医学。急救成功不会生成一次反击或新的攻击。临时疯狂的扣轮和症状由引擎掷出；战斗轮不会因此强制跳过行动。表Ⅷ不自动改生命或物品。恐惧和躁狂不自动写入角色卡，也不自动改变战斗骰。生命回复不能靠存档接口加血，只能由规则回合写回引擎已经算出的体征。
+6. 濒死只做体质维持和急救/医学。急救成功不会生成一次反击或新的攻击。临时疯狂的扣轮和症状由引擎掷出。正整数战斗轮拒绝近战、射击、半自动和战技。表Ⅷ不自动改生命或物品。展开后的恐惧和躁狂写入会话，并按硬约束里的条件给技能和战斗加最多 1 枚惩罚骰，不加在理智检定上。生命回复不能靠存档接口加血，只能由规则回合写回引擎已经算出的体征。
 7. 条文检索不得产生出目、伤害、理智损失或技能点。模型若参与，只能复述已经检索到的摘录，或改写规则引擎已经结算的叙事。建卡顾问同样不得产生这些数字，也不得声称已经改过角色卡。它只返回中文文案；技能点仍只走 `POST /api/rules/skills`。
 8. 勿提交：`.env`、`资料/`、`backend/.venv`、`backend/data/sessions/`、`backend/data/users/`、`backend/knowledge/private/`、密钥、密码和 token。
 9. 用户未明确要求时：**不要** `git push`、不要改 git config、不要 `--force`。
@@ -148,13 +151,13 @@
 | 前端组件与主题 | `frontend/src/components/ui.tsx`、`frontend/src/styles/theme.css` |
 | 建卡行模型 | `frontend/src/create/model.ts` |
 | 前端 API | `frontend/src/api/client.ts`（规则请求与 SSE 解析） |
-| 自检 | `backend/scripts/check_skeleton.py`、`check_rules_core.py`、`check_bonus_penalty.py`、`check_autofire_difficulty.py`、`check_autofire_barrage.py`、`check_combat_sanity.py`、`check_sanity_tables.py`、`check_maneuver.py`、`check_kp.py`、`check_kp_knowledge.py`、`check_sessions.py`、`check_scenarios.py`、`check_create_advise.py`、`check_auth.py`、`check_mysql_chroma.py` |
+| 自检 | `backend/scripts/check_skeleton.py`、`check_rules_core.py`、`check_bonus_penalty.py`、`check_autofire_difficulty.py`、`check_autofire_barrage.py`、`check_combat_sanity.py`、`check_sanity_tables.py`、`check_maneuver.py`、`check_bout_skip.py`、`check_symptom_penalty.py`、`check_semiauto_ammo.py`、`check_kp.py`、`check_kp_knowledge.py`、`check_sessions.py`、`check_scenarios.py`、`check_create_advise.py`、`check_auth.py`、`check_mysql_chroma.py` |
 
 ---
 
 ## 建议工作流
 
-1. 改骰点或建卡 → `check_rules_core.py`。改建卡顾问 → `check_create_advise.py`，并再跑 `check_rules_core.py`、`check_occupations.py`、`check_knowledge.py`。改奖励骰或惩罚骰 → `check_bonus_penalty.py`。改连射惩罚封顶 → `check_autofire_difficulty.py`。改全自动弹幕 → `check_autofire_barrage.py`。改职业技能点 → `check_occupations.py`。改战斗、掩体或理智 → `check_combat_sanity.py`。改表ⅧⅨⅩ → `check_sanity_tables.py`。改战技或寡不敌众 → `check_maneuver.py`。改 KP 图 → `check_kp.py`。改叙事检索 → `check_kp_knowledge.py`。改检索本身 → `check_knowledge.py`。改会话 → `check_sessions.py`。改登录或会话主人 → `check_auth.py`，并再跑 `check_sessions.py`。改 MySQL 或 Chroma 开关 → `check_mysql_chroma.py`，并再跑 `check_auth.py`、`check_sessions.py`、`check_knowledge.py`、`check_kp_knowledge.py`。改剧本目录 → `check_scenarios.py`。改健康检查再跑 `check_skeleton.py`。都在 `backend/` 下用 `.venv\Scripts\python.exe scripts\...`。默认不要为了顾问自检去调用外网模型。
+1. 改骰点或建卡 → `check_rules_core.py`。改建卡顾问 → `check_create_advise.py`，并再跑 `check_rules_core.py`、`check_occupations.py`、`check_knowledge.py`。改奖励骰或惩罚骰 → `check_bonus_penalty.py`。改连射惩罚封顶 → `check_autofire_difficulty.py`。改全自动弹幕 → `check_autofire_barrage.py`。改职业技能点 → `check_occupations.py`。改战斗、掩体或理智 → `check_combat_sanity.py`。改表ⅧⅨⅩ → `check_sanity_tables.py`。改战技或寡不敌众 → `check_maneuver.py`。改发作跳过或战技回写 → `check_bout_skip.py`，并再跑 `check_maneuver.py`、`check_sessions.py`、`check_kp.py`。改恐惧或躁狂惩罚 → `check_symptom_penalty.py`，并再跑 `check_combat_sanity.py`、`check_bout_skip.py`。改半自动连射或弹匣 → `check_semiauto_ammo.py`，并再跑 `check_combat_sanity.py`、`check_bout_skip.py`、`check_sessions.py`。改 KP 图 → `check_kp.py`。改叙事检索 → `check_kp_knowledge.py`。改检索本身 → `check_knowledge.py`。改会话 → `check_sessions.py`。改登录或会话主人 → `check_auth.py`，并再跑 `check_sessions.py`。改 MySQL 或 Chroma 开关 → `check_mysql_chroma.py`，并再跑 `check_auth.py`、`check_sessions.py`、`check_knowledge.py`、`check_kp_knowledge.py`。改剧本目录 → `check_scenarios.py`。改健康检查再跑 `check_skeleton.py`。都在 `backend/` 下用 `.venv\Scripts\python.exe scripts\...`。默认不要为了顾问自检去调用外网模型。
 2. 改前端 → `npm.cmd run dev`，打开大厅看 `/api/health`；有浏览器时要点过大厅、建卡、检索、跑团。
 3. 默认自检不连接 MySQL 或 Chroma。不要为了让 health 变成 ok 去装库凑数。LangGraph 已经是 KP 图的依赖。默认不要为了自检去调用外网模型。
 4. 提交前：`git status`；**先同步 `AGENT.md` + `README.md`**。确认没有把 `资料/` 或 `.env` 加进暂存区。
@@ -189,7 +192,10 @@ Windows / PowerShell：用 `backend\.venv\Scripts\python.exe`，不要用系统 
 - [x] **补强 · 建卡顾问**：默认关闭。只写姓名、背景和建议。不掷骰，不改技能点
 - [x] **补强 · 轻量登录**：本地文件账号和可作废 token。会话按主人隔离。默认不连库
 - [x] **补强 · 可选 MySQL / Chroma**：默认关闭。打开并且连得上才接管账号、会话或检索；失败退回文件和关键词
-- [ ] **再估**：战利品、不定性疯狂疗程、半自动整轮连射、恐惧躁狂的战斗惩罚
+- [x] **补强 · 战技下拉与发作跳过**：八种战技可在跑团页选择。正整数战斗轮拦住攻击和战技。跳过本轮减 1。状态写回会话
+- [x] **补强 · 恐惧躁狂惩罚骰**：面对诱因时技能和战斗最多加 1 枚惩罚骰。理智不加。条目写入会话
+- [x] **补强 · 半自动连射与弹匣**：同一目标最多 3 发，按发累计惩罚。会话里的整数弹匣在结算后减少
+- [ ] **再估**：战利品、不定性疯狂疗程
 
 ## 已完成（摘要）
 
@@ -205,12 +211,15 @@ Windows / PowerShell：用 `backend\.venv\Scripts\python.exe`，不要用系统 
 - **剧本选择（2026-10-17）**：两篇原创短篇。大厅写入会话；`opening=true` 只摘开场，不掷骰
 - **奖励骰、惩罚骰与战技（2026-10-17）**：净十位由引擎选取。战技成功只改缴械、倒地、压制或拖拽；撞落等效果明确未实现
 - **连射、寡不敌众、掩体与表Ⅶ（2026-10-18）**：净惩罚封顶 2 并升难度。寡不敌众只加近战奖励骰。寻找掩体无论成败都失去下次攻击。临时疯狂成功后再掷扣轮和症状
-- **剩余战技（2026-10-18）**：持续劣势只记账。撞落和推出窗外默认不扣血，给出高度和材质才按表Ⅲ坠落。吸取属性只扣五项属性；POW 对抗未取胜则不扣。会话不自动记住这些状态
+- **剩余战技（2026-10-18）**：持续劣势只记账。撞落和推出窗外默认不扣血，给出高度和材质才按表Ⅲ坠落。吸取属性只扣五项属性；POW 对抗未取胜则不扣。当时会话还不记住这些状态
 - **全自动弹幕（2026-10-18）**：按技能分组，短点射 2 或 3 发。换目标只浪费弹药。命中一半或极难全中。故障后停火。单发射击接口不变
 - **表ⅧⅨⅩ（2026-10-18）**：总结症状与当场症状分开编号。恐惧和躁狂各 100 条。默认只做标记，展开后才查百表
 - **建卡顾问（2026-10-18）**：默认关闭。打开后可要姓名、背景、解释、点数思路、职业建议、润色或剧本建议。文案不能代替 `POST /api/rules/skills`
 - **轻量登录（2026-10-18）**：大厅可注册和退出。密码只存哈希。已登录只看见自己的会话；不登录仍可掷骰，并看见无主旧会话
 - **可选 MySQL / Chroma（2026-10-18）**：两个开关默认关闭。MySQL 管账号和会话 JSON；Chroma 管条文摘录。连不上就退回原来的文件和关键词。`stage` 仍是 `skeleton`
+- **战技下拉与发作跳过（2026-10-23）**：跑团下拉含八种战技。持续劣势只记账，不自动改后续骰。坠落参数不齐不扣血。正整数 `bout_rounds` 拒绝近战、射击和战技，且不扣轮；`wait` 才减 1。表Ⅷ的空值不拦。生效后的状态和吸取结果写入会话，保存按钮不能改回去
+- **恐惧与躁狂惩罚（2026-10-23）**：面对恐惧源且不是战斗或逃跑，或面对躁狂诱因且未沉浸，技能和战斗先加 1 枚惩罚骰。两条一起也只加 1 枚。理智检定不加。展开后的条目留在会话里
+- **半自动连射与弹匣（2026-10-23）**：手枪连射一次声明 1 到 3 发，第 2 发起多惩罚骰。缺出目逐发暂停。整数弹匣在整轮结算后扣减；旧档没有这个字段就不扣。全自动耗弹仍不写回会话
 
 ---
 
@@ -255,7 +264,7 @@ Windows / PowerShell：用 `backend\.venv\Scripts\python.exe`，不要用系统 
 | 方法 | 路径 | 说明 |
 | --- | --- | --- |
 | GET | `/` | 服务名、`stage=skeleton`、文档与健康检查入口 |
-| GET | `/api/health` | `status` / `stage=skeleton` / `llm=unwired`。`mysql` 为 `unwired`、`ok` 或 `error`；`chroma` 为 `unwired`、`ok`、`error` 或 `fallback`。默认 `auth=file`，MySQL 用户库连上后为 `mysql`。`knowledge.backend` 为 `keyword` 或 `chroma`。失败时可有 `mysql_error`，不含密码 |
+| GET | `/api/health` | `status` / `stage=skeleton`。`llm` 为 `configured`（配置里有密钥）或 `unwired`（没有密钥），不会为了显示 ok 去调用模型。`mysql` 为 `unwired`、`ok` 或 `error`；`chroma` 为 `unwired`、`ok`、`error` 或 `fallback`。默认 `auth=file`，MySQL 用户库连上后为 `mysql`。`knowledge.backend` 为 `keyword` 或 `chroma`。失败时可有 `mysql_error`，不含密码 |
 | POST | `/api/rules/derive` | STR…EDU，可选 `LUCK` 与 `age`。返回半值、五分之一、HP、MP、初始理智、伤害加值、体格、MOV、兴趣点、母语 |
 | POST | `/api/rules/characteristics` | 可选 `seed`、`luck_rolls`（1 或 2）。返回属性骰明细 |
 | POST | `/api/rules/combat/order` | 按敏捷、格斗技能和准备开火排序 |
@@ -273,7 +282,7 @@ Windows / PowerShell：用 `backend\.venv\Scripts\python.exe`，不要用系统 
 | POST | `/api/rules/sanity/mania` | 表Ⅹ。字段与恐惧对称，前缀是 `mania_` |
 | GET | `/api/rules/occupations` | 可选 `source=keeper` 或 `investigator`。返回公式、信用范围和技能名额 |
 | POST | `/api/rules/skills` | `occupation` 可用 id（如 `keeper/记者`）或唯一中文名。`occupation_points` / `interest_points` 是技能名到点数。非法分配 400 |
-| POST | `/api/game/act` | `text/event-stream`。`kind` 为 skill / melee / maneuver / shot / first_aid / medicine / sanity / insight / talk。缺出目时只有 `pending_roll` 和 `done`，不检索。`click=true` 由引擎掷玩家的 d100；若带了奖励骰或惩罚骰，按净骰取十位。结算后的 `narration` 可带最多两条 `refs`。默认固定句加引用；`llm=true` 且有密钥时，模型只根据 resolution 和摘录改写。目录缺失时仍是固定句。可选 `session_id`：回合后把待掷和体征写入该会话。会话有主且 token 不是这位主人时拒绝写回，无主会话仍可匿名写回。`opening=true` 时，若会话已有剧本，用开场摘录替换交谈句子，并且不调用模型、不检索 |
+| POST | `/api/game/act` | `text/event-stream`。`kind` 为 skill / melee / maneuver / shot / first_aid / medicine / sanity / insight / talk / wait。缺出目时只有 `pending_roll` 和 `done`，不检索。`click=true` 由引擎掷玩家的 d100；若带了奖励骰或惩罚骰，按净骰取十位。结算后的 `narration` 可带最多两条 `refs`。默认固定句加引用；`llm=true` 且有密钥时，模型只根据 resolution 和摘录改写。`wait` 不调用模型。目录缺失时仍是固定句。可选 `session_id`：回合后把待掷、生命、理智、战技状态和发作轮写入该会话。会话里的 `bout_rounds` 覆盖请求体。正整数时，近战、射击、战技返回 400，不写待掷。`wait` 把正整数减 1。会话有主且 token 不是这位主人时拒绝写回，无主会话仍可匿名写回。`opening=true` 时，若会话已有剧本，用开场摘录替换交谈句子，并且不调用模型、不检索 |
 | POST | `/api/auth/register` | `username` 与 `password`。密码至少 8 位。重名或过短返回 400。响应只有 `id` 和 `username` |
 | POST | `/api/auth/login` | 成功返回 `token` 和 `user`。密码不对返回 401，不说明是哪一项错 |
 | GET | `/api/auth/me` | `Authorization: Bearer <token>`。无 token 或已作废返回 401 |
@@ -490,6 +499,30 @@ KP 图：
 ```
 
 通过条件：体格低 1 级是 1 枚惩罚骰，低 3 级不能发动；哈维例子里 12 与 22 取 22，反击方更高成功等级时由反击造成伤害且不取极限；缴械、击倒不改生命；闪避平手不算战技成功。持续劣势成功且伤害为 0；旧名持续伤害记成持续劣势。撞落不给坠落参数时不扣血；20 英尺水泥、队列 3 和 4 时为 2D10、伤害 7。推出窗外复用坠落公式。吸取属性按队列扣 STR；POW 对抗未取胜则属性不变。规则接口可提交持续劣势。`unsupported` 为空，其中不再包含寡不敌众。本轮已防御达标的近战和战技净骰为 +1 奖励；免疫或次数不够则为 0；射击不加。
+
+发作跳过与回写：
+
+```powershell
+.venv\Scripts\python.exe scripts\check_bout_skip.py
+```
+
+通过条件：正整数战斗轮拒绝近战、射击和战技，轮数不变，也没有待掷。技能、交谈和急救仍可提交。`wait` 从 2 减到 0 之后近战恢复。`bout_rounds` 为 `None` 不拦截。表Ⅶ成功写入战斗轮，失败不清除。持续劣势、撞落和吸取写回会话；没给坠落参数时生命不变，25 英尺水泥按队列扣血。缺出目只暂停。保存不能把属性加回去。
+
+恐惧与躁狂惩罚：
+
+```powershell
+.venv\Scripts\python.exe scripts\check_symptom_penalty.py
+```
+
+通过条件：潜在疯狂且面对恐惧源时，技能待掷的惩罚比基线多 1；战斗或逃跑则不多。躁狂对称，已沉浸则不多。两条同时触发仍是 1。理智检定的事件里没有 `symptom_penalty`。不带这些字段的近战惩罚仍是 0。智力检定展开表Ⅸ后，会话读到洗澡恐惧症；同 id 再记一次不重复。
+
+半自动连射与弹匣：
+
+```powershell
+.venv\Scripts\python.exe scripts\check_semiauto_ammo.py
+```
+
+通过条件：3 发的累计惩罚是 0、1、2；再多 1 枚惩罚时第 3 发升难度。缺第 2 发出目就停住，后面的不结算；点一次只补一发。`magazine=2` 声明 3 发只打 2 发，耗弹 2，剩余 0。会话在整轮结算后弹匣减少，待掷时不变。单发再减 1。没有 `magazine` 的旧射击不出现 `magazine_left`。保存仍不能抬高生命。
 
 ---
 

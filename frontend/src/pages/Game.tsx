@@ -4,7 +4,7 @@ import { act, getScenario, getSession, updateSession, type ActPayload, type Game
 import { Banner, Button, Field, NumberStepper, Spinner, TextInput } from '../components/ui'
 import { INVESTIGATOR_KEY } from '../create/model'
 
-type Kind = 'skill' | 'melee' | 'shot' | 'maneuver' | 'first_aid' | 'medicine' | 'sanity' | 'insight' | 'talk'
+type Kind = 'skill' | 'melee' | 'shot' | 'maneuver' | 'first_aid' | 'medicine' | 'sanity' | 'insight' | 'talk' | 'wait'
 
 type RuleRef = { heading?: string; chapter?: string; excerpt?: string }
 
@@ -20,6 +20,9 @@ type Person = {
   max_hp: number
   dex: number
   con: number
+  str: number
+  pow: number
+  app: number
   fight: number
   dodge: number
   shoot: number
@@ -40,7 +43,21 @@ const KINDS: Array<{ id: Kind; label: string }> = [
   { id: 'sanity', label: '理智' },
   { id: 'insight', label: '智力' },
   { id: 'talk', label: '交谈' },
+  { id: 'wait', label: '跳过本轮' },
 ]
+
+const EFFECTS = ['缴械', '击倒', '抱摔', '拖拽', '持续劣势', '撞落', '推出窗外', '吸取属性']
+const FALL_EFFECTS = new Set(['撞落', '推出窗外'])
+const FLAG_LABEL: Record<string, string> = {
+  disarmed: '缴械',
+  prone: '倒地',
+  restrained: '擒抱',
+  moved: '移位',
+  disadvantaged: '持续劣势',
+  knocked_off: '撞落',
+  through_window: '推出窗外',
+}
+const DRAIN_LABEL: Record<string, string> = { str: '力量', con: '体质', pow: 'POW', dex: '敏捷', app: '外貌' }
 
 let logSequence = 0
 function logId(): string {
@@ -57,6 +74,9 @@ function freshPerson(id: string, auto: boolean): Person {
     max_hp: 12,
     dex: 50,
     con: 50,
+    str: 50,
+    pow: 50,
+    app: 50,
     fight: 40,
     dodge: 25,
     shoot: 40,
@@ -84,8 +104,29 @@ export default function Game() {
   const [response, setResponse] = useState('反击')
   const [effect, setEffect] = useState('缴械')
   const [defenderEffect, setDefenderEffect] = useState('击倒')
+  const [disadvantageMode, setDisadvantageMode] = useState<'penalty_on_target' | 'bonus_vs_target'>('penalty_on_target')
+  const [fallFeet, setFallFeet] = useState('')
+  const [fallSurface, setFallSurface] = useState('')
+  const [drainChar, setDrainChar] = useState('STR')
+  const [drainFormula, setDrainFormula] = useState('1D10')
+  const [drainPermanent, setDrainPermanent] = useState(true)
+  const [opposedPow, setOpposedPow] = useState(false)
+  const [boutRounds, setBoutRounds] = useState<number | null>(null)
+  const [board, setBoard] = useState<Record<string, Record<string, unknown>>>({})
+  const [phobias, setPhobias] = useState<Array<{ id: string; summary?: string }>>([])
+  const [manias, setManias] = useState<Array<{ id: string; summary?: string }>>([])
+  const [symptomId, setSymptomId] = useState('')
+  const [underlying, setUnderlying] = useState(false)
+  const [facingPhobia, setFacingPhobia] = useState(false)
+  const [fightOrFlee, setFightOrFlee] = useState(false)
+  const [facingMania, setFacingMania] = useState(false)
+  const [maniaImmersed, setManiaImmersed] = useState(false)
+  const [expandTables, setExpandTables] = useState(false)
   const [bonusDice, setBonusDice] = useState(0)
   const [penaltyDice, setPenaltyDice] = useState(0)
+  const [shotMode, setShotMode] = useState<'single' | 'semiauto'>('single')
+  const [volley, setVolley] = useState(2)
+  const [magazine, setMagazine] = useState<number | null>(null)
   const [sanityNow, setSanityNow] = useState(45)
   const [successLoss, setSuccessLoss] = useState('0')
   const [failureLoss, setFailureLoss] = useState('1D6')
@@ -155,6 +196,9 @@ export default function Game() {
       max_hp: sheet.max_hp,
       dex: typeof sheet.stats.DEX === 'number' ? sheet.stats.DEX : current.dex,
       con: typeof sheet.stats.CON === 'number' ? sheet.stats.CON : current.con,
+      str: typeof sheet.stats.STR === 'number' ? sheet.stats.STR : current.str,
+      pow: typeof sheet.stats.POW === 'number' ? sheet.stats.POW : current.pow,
+      app: typeof sheet.stats.APP === 'number' ? sheet.stats.APP : current.app,
       fight: skillOf(sheet.skills ?? [], '格斗') ?? current.fight,
       dodge: skillOf(sheet.skills ?? [], '闪避') ?? current.dodge,
       shoot: skillOf(sheet.skills ?? [], '射击') ?? current.shoot,
@@ -175,6 +219,13 @@ export default function Game() {
         })
       }
     }
+    setBoutRounds(typeof sheet.bout_rounds === 'number' ? sheet.bout_rounds : null)
+    setBoard(session.combat_status && typeof session.combat_status === 'object' ? session.combat_status : {})
+    setPhobias(Array.isArray(sheet.phobias) ? sheet.phobias : [])
+    setManias(Array.isArray(sheet.manias) ? sheet.manias : [])
+    setSymptomId(typeof sheet.symptom_id === 'string' ? sheet.symptom_id : '')
+    setUnderlying(sheet.underlying_insanity === true)
+    setMagazine(typeof sheet.magazine === 'number' ? sheet.magazine : null)
     setPrefillNote(
       session.pending_roll
         ? `已加载「${session.name}」。上次停在待掷，请重新提交同一行动，再点掷骰。`
@@ -193,10 +244,34 @@ export default function Game() {
             return (person as { id?: unknown }).id === current.id
           }) as { hp?: unknown } | undefined
           if (!match || typeof match.hp !== 'number') return current
-          return { ...current, hp: match.hp }
+          const next = { ...current, hp: match.hp }
+          const row = match as Record<string, unknown>
+          for (const key of ['str', 'con', 'pow', 'dex', 'app'] as const) {
+            if (typeof row[key] === 'number') next[key] = row[key]
+          }
+          return next
         })
       }
       if (typeof event.data.san === 'number') setSanityNow(event.data.san)
+      if (typeof event.data.bout_rounds === 'number') setBoutRounds(event.data.bout_rounds)
+      if (typeof event.data.magazine_left === 'number') setMagazine(event.data.magazine_left)
+      if (typeof event.data.symptom_id === 'string') setSymptomId(event.data.symptom_id)
+      rememberEntry(event.data.phobia_id, event.data.phobia_summary, setPhobias)
+      rememberEntry(event.data.mania_id, event.data.mania_summary, setManias)
+      const maneuver = event.data.maneuver
+      if (maneuver && typeof maneuver === 'object' && (maneuver as { applied?: unknown }).applied === true && Array.isArray(people)) {
+        setBoard((current) => rememberStatus(current, people, maneuver as Record<string, unknown>))
+      }
+    }
+  }
+
+  async function toggleUnderlying(checked: boolean) {
+    setUnderlying(checked)
+    if (!sessionId) return
+    try {
+      await updateSession(sessionId, { underlying_insanity: checked })
+    } catch (err: unknown) {
+      setError(err instanceof Error ? err.message : '潜在疯狂标记没有写回')
     }
   }
 
@@ -221,13 +296,21 @@ export default function Game() {
   function payloadFor(click: boolean, extra: Partial<ActPayload> = {}): ActPayload {
     const base: ActPayload = { kind, click, llm, ...extra }
     if (sessionId) base.session_id = sessionId
+    if (kind === 'skill' || kind === 'melee' || kind === 'shot' || kind === 'maneuver') {
+      base.underlying_insanity = underlying
+      base.facing_phobia_trigger = facingPhobia
+      base.phobia_fight_or_flee = fightOrFlee
+      base.facing_mania_trigger = facingMania
+      base.mania_immersed = maniaImmersed
+    }
     if (kind === 'skill') return { ...base, value: skillValue, difficulty, bonus_dice: bonusDice, penalty_dice: penaltyDice }
     if (kind === 'talk') return { ...base, text: talk }
+    if (kind === 'wait') return base
     if (kind === 'sanity') return { ...base, current: sanityNow, success: successLoss, failure: failureLoss }
-    if (kind === 'insight') return { ...base, intelligence }
+    if (kind === 'insight') return { ...base, intelligence, expand_tables: expandTables }
     const answer = kind === 'maneuver' ? response : response === '战技' ? '反击' : response
     if (kind === 'maneuver') {
-      return {
+      const body: ActPayload = {
         ...base,
         attacker: combatant(player, playerBonus),
         defender: combatant(other),
@@ -237,10 +320,29 @@ export default function Game() {
         bonus_dice: bonusDice,
         penalty_dice: penaltyDice,
       }
+      if (effect === '持续劣势' || (answer === '战技' && defenderEffect === '持续劣势')) {
+        body.disadvantage_mode = disadvantageMode
+      }
+      if (FALL_EFFECTS.has(effect) || (answer === '战技' && FALL_EFFECTS.has(defenderEffect))) {
+        const feet = Number(fallFeet)
+        if (fallFeet.trim() !== '' && fallSurface && Number.isInteger(feet) && feet >= 0) {
+          body.fall_feet = feet
+          body.fall_surface = fallSurface
+        }
+      }
+      if (effect === '吸取属性' || (answer === '战技' && defenderEffect === '吸取属性')) {
+        body.drain_characteristic = drainChar
+        body.drain_formula = drainFormula.trim() || '1D10'
+        body.drain_permanent = drainPermanent
+        body.opposed_pow = opposedPow
+      }
+      return body
     }
     if (kind === 'melee') return { ...base, attacker: combatant(player, playerBonus), defender: combatant(other), response: answer }
     if (kind === 'shot') {
-      return { ...base, attacker: combatant(player, playerBonus), target: combatant(other), difficulty, bonus_dice: bonusDice, penalty_dice: penaltyDice }
+      const body: ActPayload = { ...base, attacker: combatant(player, playerBonus), target: combatant(other), difficulty, bonus_dice: bonusDice, penalty_dice: penaltyDice }
+      if (shotMode === 'semiauto') return { ...body, kind: 'semiauto', shots: volley }
+      return body
     }
     return { ...base, actor: combatant(player, playerBonus), target: combatant(other) }
   }
@@ -286,6 +388,9 @@ export default function Game() {
         max_hp: draft.derived?.hp ?? current.max_hp,
         dex: draft.stats?.DEX ?? current.dex,
         con: draft.stats?.CON ?? current.con,
+        str: draft.stats?.STR ?? current.str,
+        pow: draft.stats?.POW ?? current.pow,
+        app: draft.stats?.APP ?? current.app,
         fight: skillTotal('格斗') ?? current.fight,
         dodge: skillTotal('闪避') ?? current.dodge,
         shoot: skillTotal('射击') ?? current.shoot,
@@ -305,6 +410,9 @@ export default function Game() {
       setPrefillNote('建卡摘要无法读取。')
     }
   }
+
+  const boutActive = typeof boutRounds === 'number' && boutRounds > 0
+  const combatLocked = boutActive && (kind === 'melee' || kind === 'shot' || kind === 'maneuver')
 
   return (
     <div className="stack">
@@ -403,38 +511,62 @@ export default function Game() {
             </div>
           ) : null}
           {kind === 'insight' ? (
-            <Field label="智力">
-              <NumberStepper label="智力" value={intelligence} max={99} onChange={setIntelligence} />
-            </Field>
+            <div className="stack">
+              <Field label="智力">
+                <NumberStepper label="智力" value={intelligence} max={99} onChange={setIntelligence} />
+              </Field>
+              <label className="check">
+                <input type="checkbox" checked={expandTables} onChange={(event) => setExpandTables(event.target.checked)} />
+                展开恐惧或躁狂表（默认不展开）
+              </label>
+            </div>
           ) : null}
           {kind === 'maneuver' ? (
-            <div className="form-grid">
-              <Field label="效果" hint="缴械、击倒、抱摔和拖拽不另造成伤害。">
-                <select className="input" value={effect} onChange={(event) => setEffect(event.target.value)}>
-                  <option>缴械</option>
-                  <option>击倒</option>
-                  <option>抱摔</option>
-                  <option>拖拽</option>
-                </select>
-              </Field>
-              <Field label="对方回应">
-                <select className="input" value={response} onChange={(event) => setResponse(event.target.value)}>
-                  <option>反击</option>
-                  <option>闪避</option>
-                  <option>战技</option>
-                  <option>无</option>
-                </select>
-              </Field>
-              {response === '战技' ? (
-                <Field label="对方的战技" hint="对方若以战技回应，成功时用这个效果，不造成伤害。">
-                  <select className="input" value={defenderEffect} onChange={(event) => setDefenderEffect(event.target.value)}>
-                    <option>缴械</option>
-                    <option>击倒</option>
-                    <option>抱摔</option>
-                    <option>拖拽</option>
+            <div className="stack">
+              <div className="form-grid">
+                <Field label="效果" hint="缴械、击倒、抱摔和拖拽不另造成伤害。新效果只在你填了对应参数时才结算坠落或吸取。">
+                  <select className="input" value={effect} onChange={(event) => setEffect(event.target.value)}>
+                    {EFFECTS.map((name) => (
+                      <option key={name}>{name}</option>
+                    ))}
                   </select>
                 </Field>
-              ) : null}
+                <Field label="对方回应">
+                  <select className="input" value={response} onChange={(event) => setResponse(event.target.value)}>
+                    <option>反击</option>
+                    <option>闪避</option>
+                    <option>战技</option>
+                    <option>无</option>
+                  </select>
+                </Field>
+                {response === '战技' ? (
+                  <Field label="对方的战技" hint="对方若以战技回应，成功时用这个效果，不造成伤害。">
+                    <select className="input" value={defenderEffect} onChange={(event) => setDefenderEffect(event.target.value)}>
+                      {EFFECTS.map((name) => (
+                        <option key={name}>{name}</option>
+                      ))}
+                    </select>
+                  </Field>
+                ) : null}
+              </div>
+              <ManeuverExtras
+                effect={effect}
+                defenderEffect={response === '战技' ? defenderEffect : ''}
+                disadvantageMode={disadvantageMode}
+                onDisadvantage={setDisadvantageMode}
+                fallFeet={fallFeet}
+                onFallFeet={setFallFeet}
+                fallSurface={fallSurface}
+                onFallSurface={setFallSurface}
+                drainChar={drainChar}
+                onDrainChar={setDrainChar}
+                drainFormula={drainFormula}
+                onDrainFormula={setDrainFormula}
+                drainPermanent={drainPermanent}
+                onDrainPermanent={setDrainPermanent}
+                opposedPow={opposedPow}
+                onOpposedPow={setOpposedPow}
+              />
             </div>
           ) : null}
           {kind === 'melee' || kind === 'shot' || kind === 'maneuver' || kind === 'first_aid' || kind === 'medicine' ? (
@@ -449,31 +581,65 @@ export default function Game() {
                 </Field>
               ) : null}
               {kind === 'shot' ? (
-                <Field label="射击难度">
-                  <select className="input" value={difficulty} onChange={(event) => setDifficulty(event.target.value)}>
-                    <option>常规</option>
-                    <option>困难</option>
-                    <option>极难</option>
-                  </select>
-                </Field>
+                <div className="stack">
+                  <Field label="射击方式" hint="半自动是同一目标的多次单发。第 2 发多 1 枚惩罚骰，第 3 发再多 1 枚；净惩罚超过两枚才升难度，由服务端计算。">
+                    <select className="input" value={shotMode} onChange={(event) => setShotMode(event.target.value === 'semiauto' ? 'semiauto' : 'single')}>
+                      <option value="single">单发</option>
+                      <option value="semiauto">手枪连射 / 半自动</option>
+                    </select>
+                  </Field>
+                  {shotMode === 'semiauto' ? (
+                    <Field label="发数" hint="没有武器表，这里最多 3 发。弹匣不够时，后面的发数不会打出去。">
+                      <NumberStepper label="发数" value={volley} min={1} max={3} onChange={setVolley} />
+                    </Field>
+                  ) : null}
+                  <Field label="射击难度">
+                    <select className="input" value={difficulty} onChange={(event) => setDifficulty(event.target.value)}>
+                      <option>常规</option>
+                      <option>困难</option>
+                      <option>极难</option>
+                    </select>
+                  </Field>
+                  {magazine !== null ? <p className="quiet">当前弹匣 {magazine} 发。这一轮全部结算后才会减少。</p> : null}
+                </div>
               ) : null}
               <PersonFields title="你" person={player} onChange={setPlayer} />
               <PersonFields title="对方" person={other} onChange={setOther} allowAuto />
             </div>
           ) : null}
+          <SymptomPanel
+            phobias={phobias}
+            manias={manias}
+            symptomId={symptomId}
+            underlying={underlying}
+            onUnderlying={(checked) => void toggleUnderlying(checked)}
+            showTriggers={kind === 'skill' || kind === 'melee' || kind === 'shot' || kind === 'maneuver'}
+            facingPhobia={facingPhobia}
+            onFacingPhobia={setFacingPhobia}
+            fightOrFlee={fightOrFlee}
+            onFightOrFlee={setFightOrFlee}
+            facingMania={facingMania}
+            onFacingMania={setFacingMania}
+            maniaImmersed={maniaImmersed}
+            onManiaImmersed={setManiaImmersed}
+          />
           <label className="check">
             <input type="checkbox" checked={llm} onChange={(event) => setLlm(event.target.checked)} />
             调用模型改写叙事（默认关闭）
           </label>
+          {boutActive ? (
+            <p className="quiet">临时疯狂发作中，本轮无法主动攻击或使用战技。还剩 {boutRounds} 轮。交谈、技能、理智、智力和治疗仍可提交；要减少轮数请选「跳过本轮」。</p>
+          ) : null}
           <div className="row">
-            <Button disabled={busy || waiting} onClick={() => void send(payloadFor(false))}>
-              提交行动
+            <Button disabled={busy || waiting || combatLocked} onClick={() => void send(payloadFor(false))}>
+              {kind === 'wait' ? '跳过本轮' : '提交行动'}
             </Button>
             <Button tone="secondary" onClick={prefill}>
               从建卡带入
             </Button>
           </div>
           {waiting ? <p className="quiet">还有一次掷骰没完成，先处理对话里的按钮。</p> : null}
+          <StatusBoard board={board} />
         </section>
         <section className="card stack">
           <h2>记录</h2>
@@ -491,10 +657,12 @@ export default function Game() {
 
 function rollPayload(pending: Extract<LogItem, { type: 'pending' }>): ActPayload {
   const attackerRoll = pending.data.attacker_roll
+  const rolls = Array.isArray(pending.data.rolls) ? pending.data.rolls.filter((item): item is number => typeof item === 'number') : []
   return {
     ...pending.payload,
     click: true,
     ...(typeof attackerRoll === 'number' ? { attacker_roll: attackerRoll } : {}),
+    ...(rolls.length ? { rolls } : {}),
   }
 }
 
@@ -562,13 +730,26 @@ function diceNote(data: Record<string, unknown>): string {
 
 function ManeuverNote({ data }: { data: unknown }) {
   if (!data || typeof data !== 'object') return null
-  const row = data as { effect?: unknown; applied?: unknown; reason?: unknown; unsupported?: unknown }
+  const row = data as {
+    effect?: unknown
+    applied?: unknown
+    reason?: unknown
+    unsupported?: unknown
+    disadvantage_mode?: unknown
+    characteristic?: unknown
+    drained?: unknown
+    remaining?: unknown
+  }
   const unsupported = Array.isArray(row.unsupported) ? row.unsupported.map((item) => String(item)).join('、') : ''
+  const mode = row.disadvantage_mode === 'bonus_vs_target' ? '盟友对该目标 1 奖励' : row.disadvantage_mode === 'penalty_on_target' ? '目标承受 1 惩罚' : ''
+  const drained = typeof row.drained === 'number' && typeof row.characteristic === 'string' ? `${DRAIN_LABEL[row.characteristic] ?? row.characteristic} 吸取 ${row.drained}，剩余 ${String(row.remaining ?? '')}` : ''
   return (
     <p>
       战技 {String(row.effect ?? '')}
       {row.applied ? ' 已生效' : ' 未生效'}
       {typeof row.reason === 'string' && row.reason ? ` · ${row.reason}` : ''}
+      {mode ? ` · ${mode}` : ''}
+      {drained ? ` · ${drained}` : ''}
       {unsupported ? ` · 尚未做成：${unsupported}` : ''}
     </p>
   )
@@ -599,9 +780,11 @@ function LogCard({
         <header>出目</header>
         <p>
           {String(item.data.kind ?? '检定')} {String(item.data.roll ?? '')}
+          {typeof item.data.shot_index === 'number' ? ` · 第 ${item.data.shot_index + 1} 发` : ''}
           {typeof level === 'string' ? ` · ${level}` : ' · 等级尚未结算'}
         </p>
         {diceNote(item.data) ? <p>{diceNote(item.data)}</p> : null}
+        {symptomNote(item.data) ? <p>{symptomNote(item.data)}</p> : null}
       </article>
     )
   }
@@ -618,17 +801,17 @@ function LogCard({
               {row.dying ? ' · 濒死' : ''}
               {row.unconscious ? ' · 昏迷' : ''}
               {row.dead ? ' · 死亡' : ''}
-              {row.prone ? ' · 倒地' : ''}
-              {row.disarmed ? ' · 缴械' : ''}
-              {row.restrained ? ' · 被压制' : ''}
-              {row.moved ? ' · 被拖拽' : ''}
+              {statusBits(row)}
             </p>
           )
         })}
         {typeof item.data.san === 'number' ? <p>理智 {item.data.san}</p> : null}
         {typeof item.data.loss === 'number' ? <p>本次损失 {item.data.loss}</p> : null}
         {typeof item.data.damage === 'number' ? <p>伤害 {item.data.damage}</p> : null}
+        {typeof item.data.magazine_left === 'number' ? <p>弹匣剩余 {item.data.magazine_left}{typeof item.data.ammo_spent === 'number' ? ` · 本轮耗弹 ${item.data.ammo_spent}` : ''}</p> : null}
+        {item.data.truncated && typeof item.data.reason === 'string' ? <p>{item.data.reason}</p> : null}
         <ManeuverNote data={item.data.maneuver} />
+        {symptomNote(item.data) ? <p>{symptomNote(item.data)}</p> : null}
       </article>
     )
   }
@@ -637,9 +820,11 @@ function LogCard({
       <header>等待掷骰</header>
       <p>
         {String(item.data.kind ?? '检定')}
+        {typeof item.data.shot_index === 'number' ? ` · 第 ${item.data.shot_index + 1} 发` : ''}
         {item.data.value !== undefined ? ` · 目标值 ${String(item.data.value)}` : ''}
         {typeof item.data.difficulty === 'string' ? ` · ${item.data.difficulty}` : ''}
         {diceNote(item.data) ? ` · ${diceNote(item.data)}` : ''}
+        {symptomNote(item.data) ? ` · ${symptomNote(item.data)}` : ''}
       </p>
       <Button roll waiting={!busy} disabled={busy} onClick={() => onRoll(item)}>
         {busy ? '正在掷' : '掷骰'}
@@ -720,6 +905,242 @@ function skillOf(skills: object[], name: string): number | undefined {
   return typeof found?.total === 'number' ? found.total : undefined
 }
 
+function symptomNote(data: Record<string, unknown>): string {
+  if (data.symptom_penalty !== 1 || !Array.isArray(data.symptom_penalty_reasons)) return ''
+  return data.symptom_penalty_reasons.filter((item) => typeof item === 'string').join('；')
+}
+
+function rememberEntry(
+  id: unknown,
+  summary: unknown,
+  setItems: (value: Array<{ id: string; summary?: string }> | ((current: Array<{ id: string; summary?: string }>) => Array<{ id: string; summary?: string }>)) => void,
+) {
+  if (typeof id !== 'string' || !id.trim()) return
+  const name = id.trim()
+  setItems((current) => (current.some((item) => item.id === name) ? current : [...current, { id: name, summary: typeof summary === 'string' ? summary : name }]))
+}
+
+function SymptomPanel({
+  phobias,
+  manias,
+  symptomId,
+  underlying,
+  onUnderlying,
+  showTriggers,
+  facingPhobia,
+  onFacingPhobia,
+  fightOrFlee,
+  onFightOrFlee,
+  facingMania,
+  onFacingMania,
+  maniaImmersed,
+  onManiaImmersed,
+}: {
+  phobias: Array<{ id: string; summary?: string }>
+  manias: Array<{ id: string; summary?: string }>
+  symptomId: string
+  underlying: boolean
+  onUnderlying: (checked: boolean) => void
+  showTriggers: boolean
+  facingPhobia: boolean
+  onFacingPhobia: (checked: boolean) => void
+  fightOrFlee: boolean
+  onFightOrFlee: (checked: boolean) => void
+  facingMania: boolean
+  onFacingMania: (checked: boolean) => void
+  maniaImmersed: boolean
+  onManiaImmersed: (checked: boolean) => void
+}) {
+  const fear = phobias.map((item) => item.summary || item.id).join('、')
+  const mania = manias.map((item) => item.summary || item.id).join('、')
+  return (
+    <div className="stack">
+      {symptomId || fear || mania ? (
+        <p className="quiet">
+          {symptomId ? `当前症状：${symptomId}。` : ''}
+          {fear ? ` 恐惧：${fear}。` : ''}
+          {mania ? ` 躁狂：${mania}。` : ''}
+        </p>
+      ) : null}
+      <label className="check">
+        <input type="checkbox" checked={underlying} onChange={(event) => onUnderlying(event.target.checked)} />
+        潜在疯狂（只作标记，不是疗程）
+      </label>
+      {showTriggers ? (
+        <div className="stack">
+          <label className="check">
+            <input type="checkbox" checked={facingPhobia} onChange={(event) => onFacingPhobia(event.target.checked)} />
+            面对恐惧源
+          </label>
+          <label className="check">
+            <input type="checkbox" checked={fightOrFlee} onChange={(event) => onFightOrFlee(event.target.checked)} />
+            正在战斗或逃跑（恐惧惩罚不加）
+          </label>
+          <label className="check">
+            <input type="checkbox" checked={facingMania} onChange={(event) => onFacingMania(event.target.checked)} />
+            面对躁狂诱因
+          </label>
+          <label className="check">
+            <input type="checkbox" checked={maniaImmersed} onChange={(event) => onManiaImmersed(event.target.checked)} />
+            已经沉浸于躁狂（躁狂惩罚不加）
+          </label>
+          <p className="quiet">这两条同时触发也只加 1 枚惩罚骰，而且不加在理智检定上。没有对应症状时勾选也不会加骰。</p>
+        </div>
+      ) : null}
+    </div>
+  )
+}
+
+function statusBits(row: Record<string, unknown>): string {
+  const bits = Object.entries(FLAG_LABEL)
+    .filter(([key]) => row[key] === true)
+    .map(([, label]) => ` · ${label}`)
+  if (row.disadvantage_mode === 'bonus_vs_target') bits.push(' · 盟友对该目标 1 奖励')
+  if (row.disadvantage_mode === 'penalty_on_target') bits.push(' · 目标承受 1 惩罚')
+  return bits.join('')
+}
+
+function drainLine(mark: Record<string, unknown>): string {
+  const parts = Object.entries(DRAIN_LABEL)
+    .filter(([key]) => typeof mark[key] === 'number')
+    .map(([key, label]) => `${label} ${String(mark[key])}`)
+  return parts.length ? ` · ${parts.join(' · ')}` : ''
+}
+
+function rememberStatus(
+  current: Record<string, Record<string, unknown>>,
+  people: unknown[],
+  maneuver: Record<string, unknown>,
+) {
+  const next = { ...current }
+  for (const person of people) {
+    if (!person || typeof person !== 'object') continue
+    const row = person as Record<string, unknown>
+    const id = typeof row.id === 'string' ? row.id : ''
+    if (!id) continue
+    const saved = { ...(next[id] ?? {}) }
+    for (const key of Object.keys(FLAG_LABEL)) {
+      if (row[key] === true) saved[key] = true
+    }
+    if (typeof row.disadvantage_mode === 'string') saved.disadvantage_mode = row.disadvantage_mode
+    const characteristic = maneuver.characteristic
+    const remaining = maneuver.remaining
+    if (typeof characteristic === 'string' && typeof remaining === 'number' && row[characteristic] === remaining) {
+      saved[characteristic] = remaining
+    }
+    next[id] = saved
+  }
+  return next
+}
+
+function StatusBoard({ board }: { board: Record<string, Record<string, unknown>> }) {
+  const rows = Object.entries(board).filter(([, mark]) => statusBits(mark) || drainLine(mark))
+  if (!rows.length) return null
+  return (
+    <div>
+      {rows.map(([id, mark]) => (
+        <p key={id} className="quiet">
+          {id}
+          {statusBits(mark)}
+          {drainLine(mark)}
+        </p>
+      ))}
+    </div>
+  )
+}
+
+function ManeuverExtras({
+  effect,
+  defenderEffect,
+  disadvantageMode,
+  onDisadvantage,
+  fallFeet,
+  onFallFeet,
+  fallSurface,
+  onFallSurface,
+  drainChar,
+  onDrainChar,
+  drainFormula,
+  onDrainFormula,
+  drainPermanent,
+  onDrainPermanent,
+  opposedPow,
+  onOpposedPow,
+}: {
+  effect: string
+  defenderEffect: string
+  disadvantageMode: 'penalty_on_target' | 'bonus_vs_target'
+  onDisadvantage: (value: 'penalty_on_target' | 'bonus_vs_target') => void
+  fallFeet: string
+  onFallFeet: (value: string) => void
+  fallSurface: string
+  onFallSurface: (value: string) => void
+  drainChar: string
+  onDrainChar: (value: string) => void
+  drainFormula: string
+  onDrainFormula: (value: string) => void
+  drainPermanent: boolean
+  onDrainPermanent: (value: boolean) => void
+  opposedPow: boolean
+  onOpposedPow: (value: boolean) => void
+}) {
+  const showDisadvantage = effect === '持续劣势' || defenderEffect === '持续劣势'
+  const showFall = FALL_EFFECTS.has(effect) || FALL_EFFECTS.has(defenderEffect)
+  const showDrain = effect === '吸取属性' || defenderEffect === '吸取属性'
+  if (!showDisadvantage && !showFall && !showDrain) return null
+  return (
+    <div className="stack">
+      {showDisadvantage ? (
+        <Field label="持续劣势" hint="只记账。这一轮不会自动改成惩罚骰或奖励骰。">
+          <select className="input" value={disadvantageMode} onChange={(event) => onDisadvantage(event.target.value as 'penalty_on_target' | 'bonus_vs_target')}>
+            <option value="penalty_on_target">目标承受 1 惩罚</option>
+            <option value="bonus_vs_target">盟友对该目标 1 奖励</option>
+          </select>
+        </Field>
+      ) : null}
+      {showFall ? (
+        <div className="form-grid">
+          <Field label="坠落高度（英尺）" hint="留空则只记状态，不扣生命。高度和材质都要有才会掷坠落。">
+            <TextInput value={fallFeet} onChange={(event) => onFallFeet(event.target.value)} />
+          </Field>
+          <Field label="落点">
+            <select className="input" value={fallSurface} onChange={(event) => onFallSurface(event.target.value)}>
+              <option value="">不结算坠落</option>
+              <option>淤泥</option>
+              <option>草地</option>
+              <option>水泥</option>
+            </select>
+          </Field>
+        </div>
+      ) : null}
+      {showDrain ? (
+        <div className="form-grid">
+          <Field label="吸取属性">
+            <select className="input" value={drainChar} onChange={(event) => onDrainChar(event.target.value)}>
+              <option>STR</option>
+              <option>CON</option>
+              <option>POW</option>
+              <option>DEX</option>
+              <option>APP</option>
+            </select>
+          </Field>
+          <Field label="吸取骰" hint="例如 1D10。由规则引擎掷，页面不自己掷。">
+            <TextInput value={drainFormula} onChange={(event) => onDrainFormula(event.target.value)} />
+          </Field>
+          <label className="check">
+            <input type="checkbox" checked={drainPermanent} onChange={(event) => onDrainPermanent(event.target.checked)} />
+            永久吸取
+          </label>
+          <label className="check">
+            <input type="checkbox" checked={opposedPow} onChange={(event) => onOpposedPow(event.target.checked)} />
+            先做 POW 对抗（出目仍等点击）
+          </label>
+        </div>
+      ) : null}
+    </div>
+  )
+}
+
 function combatant(person: Person, bonus: typeof ZERO_DB = ZERO_DB): Record<string, unknown> {
   return {
     id: person.id,
@@ -727,6 +1148,9 @@ function combatant(person: Person, bonus: typeof ZERO_DB = ZERO_DB): Record<stri
     max_hp: person.max_hp,
     dex: person.dex,
     con: person.con,
+    str: person.str,
+    pow: person.pow,
+    app: person.app,
     fight: person.fight,
     dodge: person.dodge,
     shoot: person.shoot,

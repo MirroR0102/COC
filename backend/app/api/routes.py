@@ -1,7 +1,7 @@
 """健康检查。stage 仍是 skeleton，便于原有自检；条文索引用 knowledge 字段单独报告。"""
 from fastapi import APIRouter
 
-from app.config import RULEBOOK_KB
+from app.config import RULEBOOK_KB, get_settings
 from app.db.mysql import auth_backend_name, mysql_health
 from app.knowledge.chroma_index import chroma_health
 from app.knowledge.search import index_status
@@ -22,7 +22,7 @@ def health() -> dict:
         "status": "ok",
         "stage": "skeleton",
         "service": "coc-kp",
-        "llm": "unwired",
+        "llm": "configured" if get_settings().openai_api_key.strip() else "unwired",
         "mysql": mysql_state,
         "chroma": chroma_health(),
         "auth": auth_backend_name(),

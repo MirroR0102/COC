@@ -32,6 +32,8 @@ class SessionUpdate(BaseModel):
     pending_roll: dict | None = None
     clear_pending: bool = False
     investigator: dict | None = None
+    underlying_insanity: bool | None = None
+    magazine: int | None = None
 
 
 class CloneIn(BaseModel):

@@ -75,9 +75,9 @@ export default function Lobby() {
         </Link>
       </div>
 
-      <AccountBar />
+      <AccountBar storage={health?.mysql === 'ok' ? 'mysql' : 'file'} />
       <ScenarioPicker selected={scenarioId} onSelect={setScenarioId} />
-      <SessionsPanel scenarioId={scenarioId} authEpoch={authEpoch} />
+      <SessionsPanel scenarioId={scenarioId} authEpoch={authEpoch} storage={health?.mysql === 'ok' ? 'mysql' : 'file'} />
 
       <section className="card">
         <h2>服务状态</h2>
@@ -104,7 +104,7 @@ export default function Lobby() {
             </article>
             <article className="metric">
               <small>账号</small>
-              <b>{health.auth === 'file' ? '本地文件' : health.auth || '—'}</b>
+              <b>{health.auth === 'mysql' ? 'MySQL' : health.auth === 'file' ? '本地文件' : health.auth || '—'}</b>
             </article>
             <article className="metric">
               <small>条文检索</small>
@@ -161,7 +161,7 @@ function ScenarioPicker({ selected, onSelect }: { selected: string | null; onSel
   )
 }
 
-function AccountBar() {
+function AccountBar({ storage }: { storage: 'mysql' | 'file' }) {
   const [user, setUser] = useState<AuthUser | null>(null)
   const [ready, setReady] = useState(() => !authToken())
   const [username, setUsername] = useState('')
@@ -247,7 +247,11 @@ function AccountBar() {
   return (
     <section className="card stack">
       <h2>本机账号</h2>
-      <p className="quiet">账号存在这台电脑的文件里，还没有接 MySQL。不登录也可以掷骰、建卡和检索，并看到没有主人的旧会话。</p>
+      <p className="quiet">
+        {storage === 'mysql'
+          ? '账号在本机 MySQL 的 coc_trpg 库里。不登录也可以掷骰、建卡和检索。'
+          : '账号存在这台电脑的文件里。数据库没打开时不会连库。不登录也可以掷骰、建卡和检索，并看到没有主人的旧会话。'}
+      </p>
       <div className="form-grid">
         <Field label="用户名">
           <TextInput value={username} autoComplete="username" onChange={(event) => setUsername(event.target.value)} />
@@ -269,7 +273,7 @@ function AccountBar() {
   )
 }
 
-function SessionsPanel({ scenarioId, authEpoch }: { scenarioId: string | null; authEpoch: number }) {
+function SessionsPanel({ scenarioId, authEpoch, storage }: { scenarioId: string | null; authEpoch: number; storage: 'mysql' | 'file' }) {
   const navigate = useNavigate()
   const [rows, setRows] = useState<SessionSummary[]>([])
   const [titles, setTitles] = useState<Record<string, string>>({})
@@ -365,7 +369,8 @@ function SessionsPanel({ scenarioId, authEpoch }: { scenarioId: string | null; a
         </Button>
       </div>
       <p className="quiet">
-        会话仍是这台电脑上的 JSON 文件，不是 MySQL。{authToken() ? '当前只显示你的会话。' : '当前只显示没有主人的会话。'}
+        {storage === 'mysql' ? '会话写在本机 MySQL 里。' : '会话仍是这台电脑上的 JSON 文件。'}
+        {authToken() ? '当前只显示你的会话。' : '当前只显示没有主人的会话。'}
         保存不会把生命改高。
         {scenarioId ? ` 当前选中的剧本是 ${titles[scenarioId] ?? scenarioId}。` : ''}
       </p>

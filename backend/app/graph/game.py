@@ -15,9 +15,10 @@ from langgraph.graph import END, START, StateGraph
 
 from app.config import get_settings
 from app.knowledge.search import search_knowledge
-from app.rules.combat import maneuver_dice_budget, resolve_first_aid, resolve_maneuver, resolve_medicine, resolve_melee, resolve_shot
-from app.rules.dice import net_dice, roll_bonus_penalty, roll_d100, skill_check
-from app.rules.sanity import resolve_insanity_insight, resolve_sanity
+from app.rules.combat import empty_magazine, maneuver_dice_budget, note_spent_round, resolve_first_aid, resolve_maneuver, resolve_medicine, resolve_melee, resolve_semiauto, resolve_shot
+from app.rules.dice import cap_penalty_escalate_difficulty, net_dice, roll_bonus_penalty, roll_d100, skill_check
+from app.rules.sanity import resolve_insanity_insight, resolve_mania_roll, resolve_phobia_roll, resolve_sanity
+from app.rules.symptom_penalty import symptom_penalty_dice
 
 Narrator = Callable[[dict, dict], str]
 
@@ -42,10 +43,27 @@ def build_graph(narrator: Narrator | None = None):
     return graph.compile()
 
 
+_COMBAT_KINDS = {"melee", "shot", "maneuver", "semiauto"}
+
+
+def _reject_combat_bout(action: dict) -> None:
+    """临时疯狂的战斗轮只拦主动攻击和战技。
+
+    bout_rounds 不是正整数时不拦，表Ⅷ 的 None 也不是发作轮。
+    被拒绝的出手不扣轮数；只有 kind 为 wait 的「跳过本轮」才减 1。
+    """
+    rounds = action.get("bout_rounds")
+    if isinstance(rounds, bool) or not isinstance(rounds, int) or rounds <= 0:
+        return
+    if action.get("kind") in _COMBAT_KINDS:
+        raise ValueError("临时疯狂发作中，本轮无法主动攻击或使用战技")
+
+
 def run_turn(action: dict, narrator: Narrator | None = None) -> dict:
     """跑一轮。缺玩家出目时 events 里只有 pending_roll，不会有叙事。"""
     if not isinstance(action, dict) or not action.get("kind"):
         raise ValueError("行动须写明 kind")
+    _reject_combat_bout(action)
     voice = narrator
     if voice is None and action.get("llm"):
         voice = llm_narrator
@@ -64,6 +82,18 @@ def stub_narrator(resolution: dict, action: dict) -> str:
     """结算之后才允许说成败。这里只转述引擎已经给出的等级。"""
     if action.get("kind") == "talk":
         return "你把话说了出去。"
+    if action.get("kind") == "semiauto":
+        count = resolution.get("shot_count")
+        if resolution.get("truncated") and not count:
+            return "弹匣是空的，这一轮没有开火。"
+        if resolution.get("truncated"):
+            return f"弹匣不够，这一轮只打出 {count} 发。"
+        return f"半自动连射打出 {count} 发。"
+    if action.get("kind") == "wait":
+        left = resolution.get("bout_rounds")
+        if isinstance(left, int) and not isinstance(left, bool):
+            return f"你没有主动出手。临时疯狂发作还剩 {left} 轮。"
+        return "你没有主动出手。"
     level = resolution.get("level") or resolution.get("attacker_level")
     if level:
         return f"骰子落定，这一下是{level}。"
@@ -127,15 +157,19 @@ def llm_narrator(resolution: dict, action: dict) -> str:
 
 
 def _play(state: TurnState) -> dict:
+    _reject_combat_bout(state["action"])
     action = _prepare(state["action"])
     rng = random.Random(action["seed"]) if action.get("seed") is not None else random.Random()
     result = _settle(action, rng)
     if result.get("pending"):
         pending = dict(result["pending"])
         events = []
-        if result.get("attacker_roll") is not None:
+        if action.get("kind") == "semiauto":
+            events.extend(_semiauto_roll_events(action, result))
+        elif result.get("attacker_roll") is not None:
             pending["attacker_roll"] = result["attacker_roll"]
             events.append({"event": "roll", "data": {"side": "attacker", "kind": "攻击", "roll": result["attacker_roll"]}})
+        _tag_symptom(pending, action)
         events.append({"event": "pending_roll", "data": pending})
         events.append({"event": "done", "data": {"pending": pending, "narration": ""}})
         action.pop("_rng_state", None)
@@ -155,7 +189,7 @@ def _narrate(state: TurnState, narrator: Narrator) -> dict:
     context = dict(action)
     context["_refs"] = refs
     plain = stub_narrator(resolution, action)
-    spoken = narrator(resolution, context)
+    spoken = plain if action.get("kind") == "wait" else narrator(resolution, context)
     if not isinstance(spoken, str) or not spoken.strip():
         spoken = plain
     else:
@@ -216,7 +250,26 @@ def _prepare(action: dict) -> dict:
         "opposed_pow": bool(action.get("opposed_pow")),
         "attacker_pow_roll": action.get("attacker_pow_roll"),
         "defender_pow_roll": action.get("defender_pow_roll"),
+        "bout_rounds": action.get("bout_rounds"),
+        "phobias": list(action.get("phobias") or []),
+        "manias": list(action.get("manias") or []),
+        "underlying_insanity": bool(action.get("underlying_insanity")),
+        "symptom": action.get("symptom") or action.get("symptom_id"),
+        "facing_phobia_trigger": bool(action.get("facing_phobia_trigger")),
+        "phobia_fight_or_flee": bool(action.get("phobia_fight_or_flee")),
+        "facing_mania_trigger": bool(action.get("facing_mania_trigger")),
+        "mania_immersed": bool(action.get("mania_immersed")),
+        "expand_tables": bool(action.get("expand_tables")),
+        "phobia_roll": action.get("phobia_roll"),
+        "mania_roll": action.get("mania_roll"),
+        "phobia_entry": action.get("phobia_entry"),
+        "mania_entry": action.get("mania_entry"),
+        "shots": action.get("shots"),
+        "rolls": action.get("rolls"),
+        "magazine": action.get("magazine"),
+        "half_hidden": bool(action.get("half_hidden")),
     }
+    _apply_symptom_penalty(prepared)
     rng = random.Random(prepared["seed"]) if prepared["seed"] is not None else random.Random()
     _fill_click(prepared, rng)
     _fill_auto(prepared, rng)
@@ -228,6 +281,9 @@ def _fill_click(action: dict, rng: random.Random) -> None:
     if not action["click"]:
         return
     kind = action["kind"]
+    if kind == "semiauto":
+        _click_semiauto(action, rng)
+        return
     if kind in {"skill", "shot", "sanity", "insight", "first_aid", "medicine"} and action["roll"] is None:
         action["roll"] = _clicked_roll(action, rng) if kind in {"skill", "shot"} else roll_d100(rng)["roll"]
         return
@@ -272,6 +328,11 @@ def _settle(action: dict, rng: random.Random) -> dict:
     kind = action["kind"]
     if kind == "talk":
         return {"pending": None, "kind": "talk"}
+    if kind == "wait":
+        # 只扣正整数发作轮，不掷骰。None 不是发作，跳过也不改这个字段。
+        rounds = action.get("bout_rounds")
+        left = rounds - 1 if isinstance(rounds, int) and not isinstance(rounds, bool) and rounds > 0 else None
+        return {"pending": None, "kind": "wait", "bout_rounds": left}
     if kind == "skill":
         if action["value"] is None:
             raise ValueError("技能检定缺少技能值")
@@ -315,7 +376,10 @@ def _settle(action: dict, rng: random.Random) -> dict:
             queue,
         )
     if kind == "shot":
-        return resolve_shot(
+        magazine = action.get("magazine")
+        if isinstance(magazine, int) and not isinstance(magazine, bool) and magazine < 1:
+            return empty_magazine(action.get("attacker") or {}, action.get("target") or {})
+        result = resolve_shot(
             action["attacker"],
             action["target"],
             action["difficulty"],
@@ -324,6 +388,23 @@ def _settle(action: dict, rng: random.Random) -> dict:
             queue,
             action["bonus_dice"],
             action["penalty_dice"],
+        )
+        if isinstance(magazine, int) and not isinstance(magazine, bool):
+            note_spent_round(result, magazine, 1)
+        return result
+    if kind == "semiauto":
+        return resolve_semiauto(
+            action["attacker"],
+            action["target"],
+            action.get("shots"),
+            rolls=action.get("rolls"),
+            difficulty=action["difficulty"],
+            bonus_dice=action["bonus_dice"],
+            penalty_dice=action["penalty_dice"],
+            half_hidden=bool(action.get("half_hidden")),
+            magazine=action.get("magazine") if isinstance(action.get("magazine"), int) and not isinstance(action.get("magazine"), bool) else None,
+            rng=rng,
+            queue=queue,
         )
     if kind == "first_aid":
         return resolve_first_aid(action["actor"], action["target"], action["roll"], rng, queue)
@@ -347,29 +428,49 @@ def _settle(action: dict, rng: random.Random) -> dict:
     if kind == "insight":
         if action["intelligence"] is None:
             raise ValueError("智力检定缺少智力")
-        return resolve_insanity_insight(action["intelligence"], action["roll"], rng, queue, auto=action["auto"])
+        return resolve_insanity_insight(
+            action["intelligence"],
+            action["roll"],
+            rng,
+            queue,
+            auto=action["auto"],
+            expand_tables=bool(action.get("expand_tables")),
+            phobia_roll=action.get("phobia_roll"),
+            mania_roll=action.get("mania_roll"),
+            phobia_entry=action.get("phobia_entry"),
+            mania_entry=action.get("mania_entry"),
+        )
+    if kind == "phobia":
+        return resolve_phobia_roll(action.get("phobia_roll"), action.get("phobia_entry"), rng, queue)
+    if kind == "mania":
+        return resolve_mania_roll(action.get("mania_roll"), action.get("mania_entry"), rng, queue)
     raise ValueError(f"不认识的行动：{kind}")
 
 
 def _roll_events(action: dict, result: dict) -> list[dict]:
     kind = action["kind"]
+    if kind == "wait":
+        return []
     if kind == "skill":
         data = {"kind": "技能", "roll": result["roll"], "level": result["level"], "success": result["success"]}
-        return [{"event": "roll", "data": _dice_fields(data, result)}]
+        return [{"event": "roll", "data": _tag_symptom(_dice_fields(data, result), action)}]
     if kind == "melee":
         events = []
         if action.get("attacker_roll") is not None:
             events.append(
                 {
                     "event": "roll",
-                    "data": _dice_fields(
-                        {
-                            "side": "attacker",
-                            "kind": "攻击",
-                            "roll": action["attacker_roll"],
-                            "level": result.get("attacker_level"),
-                        },
-                        action.get("_attacker_dice"),
+                    "data": _tag_symptom(
+                        _dice_fields(
+                            {
+                                "side": "attacker",
+                                "kind": "攻击",
+                                "roll": action["attacker_roll"],
+                                "level": result.get("attacker_level"),
+                            },
+                            action.get("_attacker_dice"),
+                        ),
+                        action,
                     ),
                 }
             )
@@ -392,14 +493,17 @@ def _roll_events(action: dict, result: dict) -> list[dict]:
             events.append(
                 {
                     "event": "roll",
-                    "data": _dice_fields(
-                        {
-                            "side": "attacker",
-                            "kind": "战技",
-                            "roll": action["attacker_roll"],
-                            "level": result.get("attacker_level"),
-                        },
-                        action.get("_attacker_dice"),
+                    "data": _tag_symptom(
+                        _dice_fields(
+                            {
+                                "side": "attacker",
+                                "kind": "战技",
+                                "roll": action["attacker_roll"],
+                                "level": result.get("attacker_level"),
+                            },
+                            action.get("_attacker_dice"),
+                        ),
+                        action,
                     ),
                 }
             )
@@ -419,12 +523,17 @@ def _roll_events(action: dict, result: dict) -> list[dict]:
                 }
             )
         return events
+    if kind == "semiauto":
+        return _semiauto_roll_events(action, result)
     if kind in {"shot", "first_aid", "medicine", "sanity", "insight"}:
         roll = result.get("roll", action.get("roll"))
         if roll is None:
             return []
         data = {"kind": _KIND_LABEL[kind], "roll": roll, "level": result.get("level"), "success": result.get("success")}
-        return [{"event": "roll", "data": _dice_fields(data, action.get("_dice"))}]
+        tagged = _dice_fields(data, action.get("_dice"))
+        if kind == "shot":
+            tagged = _tag_symptom(tagged, action)
+        return [{"event": "roll", "data": tagged}]
     return []
 
 
@@ -449,7 +558,13 @@ def _vitals(action: dict, result: dict) -> dict:
                     "through_window": bool(person.get("through_window")),
                 }
             )
-    return {
+            if isinstance(person.get("disadvantage_mode"), str):
+                people[-1]["disadvantage_mode"] = person["disadvantage_mode"]
+            for stat in ("str", "con", "pow", "dex", "app"):
+                value = person.get(stat)
+                if isinstance(value, int) and not isinstance(value, bool):
+                    people[-1][stat] = value
+    data = {
         "people": people,
         "damage": result.get("damage"),
         "san": result.get("san"),
@@ -457,6 +572,130 @@ def _vitals(action: dict, result: dict) -> dict:
         "temporary_gate": result.get("temporary_gate"),
         "maneuver": result.get("maneuver_result"),
     }
+    left = result.get("magazine_left")
+    if isinstance(left, int) and not isinstance(left, bool) and left >= 0:
+        data["magazine_left"] = left
+        if isinstance(result.get("ammo_spent"), int) and not isinstance(result.get("ammo_spent"), bool):
+            data["ammo_spent"] = result["ammo_spent"]
+    if result.get("truncated") and result.get("reason"):
+        data["truncated"] = True
+        data["reason"] = result["reason"]
+    rounds = result.get("bout_rounds")
+    if isinstance(rounds, int) and not isinstance(rounds, bool) and rounds >= 0:
+        data["bout_rounds"] = rounds
+    for key in (
+        "symptom_id",
+        "symptom_summary",
+        "phobia_id",
+        "phobia_summary",
+        "phobia_latin",
+        "mania_id",
+        "mania_summary",
+        "mania_latin",
+    ):
+        if result.get(key):
+            data[key] = result[key]
+    return _tag_symptom(data, action)
+
+
+def _apply_symptom_penalty(action: dict) -> None:
+    """症状惩罚先并入 penalty_dice，之后才是体格惩罚、连射累计和封顶。"""
+    info = symptom_penalty_dice(
+        phobias=action.get("phobias"),
+        manias=action.get("manias"),
+        underlying_insanity=bool(action.get("underlying_insanity")),
+        bout_rounds=action.get("bout_rounds"),
+        symptom=action.get("symptom"),
+        facing_phobia_trigger=bool(action.get("facing_phobia_trigger")),
+        phobia_fight_or_flee=bool(action.get("phobia_fight_or_flee")),
+        facing_mania_trigger=bool(action.get("facing_mania_trigger")),
+        mania_immersed=bool(action.get("mania_immersed")),
+        kind=action.get("kind"),
+    )
+    action["_symptom_penalty"] = info
+    if info["extra_penalty"]:
+        action["penalty_dice"] = int(action.get("penalty_dice") or 0) + info["extra_penalty"]
+
+
+def _tag_symptom(data: dict, action: dict) -> dict:
+    info = action.get("_symptom_penalty")
+    if not isinstance(info, dict) or not info.get("extra_penalty"):
+        return data
+    data["symptom_penalty"] = info["symptom_penalty"]
+    data["symptom_penalty_reasons"] = list(info["reasons"])
+    return data
+
+
+def _click_semiauto(action: dict, rng: random.Random) -> None:
+    """一次点击只补齐下一发还没有的出目。已经给出的前缀原样保留。"""
+    if not action.get("click"):
+        return
+    magazine = action.get("magazine")
+    tracked = magazine if isinstance(magazine, int) and not isinstance(magazine, bool) else None
+    _declared, fired, _truncated = _semiauto_fired(action.get("shots"), tracked)
+    rolls = _leading_rolls(action.get("rolls"), fired)
+    action["_known_before"] = len(rolls)
+    if len(rolls) >= fired:
+        action["rolls"] = rolls
+        return
+    index = len(rolls)
+    capped = cap_penalty_escalate_difficulty(action["difficulty"], action["bonus_dice"] or 0, (action["penalty_dice"] or 0) + index)
+    if capped["net"] == 0:
+        rolls.append(roll_d100(rng)["roll"])
+    else:
+        picked = roll_bonus_penalty(capped["bonus_dice"], capped["penalty_dice"], rng)
+        action["_dice"] = picked
+        rolls.append(picked["roll"])
+    action["rolls"] = rolls
+
+
+def _semiauto_fired(shots: object, magazine: int | None) -> tuple[int, int, bool]:
+    if isinstance(shots, bool) or not isinstance(shots, int) or shots < 1 or shots > 3:
+        raise ValueError("半自动连射须为 1 到 3 发")
+    if magazine is None:
+        return shots, shots, False
+    if magazine < 0:
+        raise ValueError("弹匣须为非负整数")
+    fired = min(shots, magazine)
+    return shots, fired, fired < shots
+
+
+def _leading_rolls(value: object, limit: int) -> list[int]:
+    if value is None:
+        return []
+    if not isinstance(value, list):
+        raise ValueError("连射出目须为列表")
+    found: list[int] = []
+    for item in value:
+        if item is None:
+            break
+        if isinstance(item, bool) or not isinstance(item, int):
+            raise ValueError("连射出目须为整数")
+        found.append(item)
+        if len(found) >= limit:
+            break
+    return found
+
+
+def _semiauto_roll_events(action: dict, result: dict) -> list[dict]:
+    shots = result.get("shots") if isinstance(result.get("shots"), list) else []
+    start = action.get("_known_before") if action.get("click") else 0
+    if not isinstance(start, int) or isinstance(start, bool) or start < 0:
+        start = 0
+    events = []
+    for shot in shots[start:]:
+        if not isinstance(shot, dict) or shot.get("roll") is None:
+            continue
+        data = {
+            "kind": "射击",
+            "roll": shot["roll"],
+            "level": shot.get("attacker_level"),
+            "success": shot.get("hit"),
+            "shot_index": shot.get("shot_index"),
+            "accumulated_penalty": shot.get("accumulated_penalty"),
+        }
+        events.append({"event": "roll", "data": _tag_symptom(_dice_fields(data, shot), action)})
+    return events
 
 
 def _clicked_roll(action: dict, rng: random.Random) -> int:
@@ -587,7 +826,7 @@ def _rule_query(action: dict) -> str:
     if kind == "maneuver":
         effect = str(action.get("effect") or "").strip()
         return f"战技 {effect}".strip()
-    if kind == "shot":
+    if kind in {"shot", "semiauto"}:
         return "射击"
     if kind == "first_aid":
         return "急救 治疗"

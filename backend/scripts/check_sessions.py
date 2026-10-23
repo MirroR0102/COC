@@ -9,6 +9,8 @@ if str(BASE) not in sys.path:
     sys.path.insert(0, str(BASE))
 
 os.environ["COC_SESSIONS_DIR"] = tempfile.mkdtemp(prefix="coc-sessions-")
+os.environ["COC_MYSQL_ENABLED"] = "false"
+os.environ["COC_CHROMA_ENABLED"] = "false"
 
 from fastapi.testclient import TestClient  # noqa: E402
 
