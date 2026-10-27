@@ -102,6 +102,7 @@ export const ACT_KINDS = [
   'melee',
   'maneuver',
   'shot',
+  'reload',
   'semiauto',
   'autofire',
   'seek_cover',
@@ -115,11 +116,35 @@ export const ACT_KINDS = [
   'development',
   'self_help',
   'psycho_cure',
+  'luck_recover',
+  'habit_fear',
+  'training',
+  'economy',
+  'background',
+  'tome_skim',
+  'tome_study',
+  'learn_spell',
   'phobia',
   'mania',
+  'encounter_start',
+  'encounter_next',
 ] as const
 
 export type ActKind = (typeof ACT_KINDS)[number]
+
+export type TomeProgress = {
+  tome_id: string
+  title: string
+  language: string
+  san_loss: string
+  cmi: number
+  cmf: number
+  mythos_rating: number
+  study_weeks: number
+  spell_hints: string[]
+  skimmed?: boolean
+  study_count?: number
+}
 
 export type ActPayload = {
   kind: ActKind
@@ -174,7 +199,7 @@ export type ActPayload = {
   san_gain?: number
   skill_label?: string
   used_luck?: boolean
-  entries?: Array<{ label: string; value: number; marked?: boolean }>
+  entries?: Array<{ label?: string; value?: number; marked?: boolean; id?: string; category?: string; text?: string; source?: string; locked?: boolean }>
   san?: number
   san_max?: number
   mode?: 'full_auto' | 'short_burst'
@@ -183,6 +208,10 @@ export type ActPayload = {
   bullets_per_target?: number
   malfunction?: number
   fault_kind?: string
+  magazine?: number | null
+  weapon_id?: string
+  capacity?: number | null
+  load?: 'full' | 'one'
   attacks_per_round?: number
   already_attacked_this_round?: boolean
   anchor?: string
@@ -194,6 +223,42 @@ export type ActPayload = {
   forbidden?: boolean
   target_kind?: 'phobia' | 'mania'
   target_id?: string
+  luck?: number
+  skill_value?: number
+  months?: number
+  habit_fear?: Array<{ creature: string; lost: number; cap: number }>
+  creature?: string
+  habit_cap?: number
+  credit?: number
+  outcome?: string
+  era?: string
+  cash?: number
+  assets?: number
+  social_security?: boolean
+  target_band?: string
+  op?: string
+  entry_id?: string
+  category?: string
+  key_connection_entry_id?: string
+  tome_id?: string
+  title?: string
+  language?: string
+  san_loss?: string
+  cmi?: number
+  cmf?: number
+  mythos_rating?: number
+  study_weeks?: number
+  spell_hints?: string[]
+  tomes?: TomeProgress[]
+  tome_study_active?: string | null
+  spells?: string[]
+  believer?: boolean
+  read_difficulty?: string
+  skip_read_check?: boolean
+  language_value?: number
+  abandon?: boolean
+  spell_name?: string
+  weeks?: number
   phobias?: Array<{ id: string; summary?: string }>
   manias?: Array<{ id: string; summary?: string }>
 }
@@ -303,6 +368,85 @@ export async function listOccupations(source?: string): Promise<Occupation[]> {
   const query = source ? `?source=${encodeURIComponent(source)}` : ''
   const body = await request<{ occupations: Occupation[] }>(`/api/rules/occupations${query}`)
   return body.occupations
+}
+
+export type WeaponRow = {
+  id: string
+  name: string
+  skill: string
+  damage: string
+  impaling: boolean
+  range_label: string
+  attacks_per_round: number
+  capacity: number | null
+  malfunction: number | null
+  firearm: boolean
+  note: string
+  price_1920s?: number | null
+  price_modern?: number | null
+  era?: string[]
+  damage_bands?: string[]
+  range_bands_yards?: number[]
+}
+
+export type FoeSummary = {
+  id: string
+  name: string
+  hp: number
+  armor: number
+  attacks_per_round: number
+  san_loss: string
+  source: string
+}
+
+export type SpawnedFoe = {
+  id: string
+  name: string
+  template: string
+  hp: number
+  max_hp: number
+  dex: number
+  con: number
+  str: number
+  pow: number
+  fight: number
+  dodge: number
+  shoot: number
+  damage: string
+  build: number
+  db: { dice: number; sides: number; flat: number }
+  armor: number
+  impaling: boolean
+  auto: boolean
+  attacks_per_round: number
+  san_loss: string
+  kp_note: string
+  source: string
+  firearm_damage_half?: boolean
+}
+
+export async function listWeapons(era?: string): Promise<WeaponRow[]> {
+  const query = era ? `?era=${encodeURIComponent(era)}` : ''
+  const body = await request<{ weapons: WeaponRow[] }>(`/api/rules/weapons${query}`)
+  return body.weapons
+}
+
+export async function getWeapon(id: string): Promise<WeaponRow> {
+  return request(`/api/rules/weapons/${encodeURIComponent(id)}`)
+}
+
+export async function listFoes(): Promise<FoeSummary[]> {
+  const body = await request<{ foes: FoeSummary[] }>('/api/rules/foes')
+  return body.foes
+}
+
+export async function spawnFoe(id: string): Promise<SpawnedFoe> {
+  return request('/api/rules/foes/spawn', { id })
+}
+
+export async function combatOrder(combatants: Array<Record<string, unknown>>): Promise<string[]> {
+  const body = await request<{ order: string[] }>('/api/rules/combat/order', { combatants })
+  return body.order
 }
 
 export async function submitSkills(body: {
@@ -450,8 +594,20 @@ export type InvestigatorState = {
   magazine?: number | null
   skill_marks?: string[]
   key_connection?: string | null
+  key_connection_entry_id?: string | null
   background_anchor?: string | null
+  background_entries?: Array<{ id: string; category: string; text: string; source?: string; locked?: boolean }>
   psycho_relation_broken?: boolean
+  habit_fear?: Array<{ creature: string; lost: number; cap: number }>
+  cash?: number
+  assets?: number
+  spending_level?: number
+  living_standard?: string
+  economy_hard_times?: boolean
+  san_max?: number
+  tomes?: TomeProgress[]
+  tome_study_active?: string | null
+  spells?: string[]
 }
 
 export type GameSession = {
@@ -465,6 +621,14 @@ export type GameSession = {
   log: Array<{ at: string; event: string; summary: string }>
   pending_roll: Record<string, unknown> | null
   combat_status?: Record<string, Record<string, unknown>>
+  encounter?: {
+    foes: SpawnedFoe[]
+    notes?: string
+    round?: number
+    order?: string[]
+    active_index?: number
+    combatants?: Array<Record<string, unknown>>
+  }
 }
 
 export function listSessions(): Promise<{ sessions: SessionSummary[] }> {
@@ -486,7 +650,22 @@ export function createSession(body: {
 
 export function updateSession(
   id: string,
-  body: { name?: string; notes?: string; scenario_id?: string | null; clear_pending?: boolean; underlying_insanity?: boolean; magazine?: number | null },
+  body: {
+    name?: string
+    notes?: string
+    scenario_id?: string | null
+    clear_pending?: boolean
+    underlying_insanity?: boolean
+    magazine?: number | null
+    encounter?: {
+      foes: SpawnedFoe[]
+      notes?: string
+      round?: number
+      order?: string[]
+      active_index?: number
+      combatants?: Array<Record<string, unknown>>
+    }
+  },
 ): Promise<GameSession> {
   return request(`/api/sessions/${id}`, body, 'PUT')
 }

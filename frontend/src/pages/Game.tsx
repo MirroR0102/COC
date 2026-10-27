@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from 'react'
 import { Link, useSearchParams } from 'react-router-dom'
-import { act, getScenario, getSession, updateSession, type ActKind, type ActPayload, type GameEvent, type GameSession } from '../api/client'
+import { act, combatOrder, getScenario, getSession, getWeapon, listFoes, listWeapons, spawnFoe, updateSession, type ActKind, type ActPayload, type FoeSummary, type GameEvent, type GameSession, type SpawnedFoe, type TomeProgress, type WeaponRow } from '../api/client'
 import { CheckRow, Choice, Field, Notice, NumberStepper, PageIntro } from '../components/fields'
 import { INVESTIGATOR_KEY } from '../create/model'
 import { Button } from '@/components/ui/button'
@@ -43,6 +43,17 @@ type Person = {
   damage: string
   build: number
   auto: boolean
+  impaling?: boolean
+  armor?: number
+  malfunction?: number | null
+  attacks_per_round?: number
+  db?: { dice: number; sides: number; flat: number }
+  template?: string
+  firearm_damage_half?: boolean
+  bite_held?: boolean
+  bite_holding?: boolean
+  bite_holder_id?: string
+  bite_kind?: string
 }
 
 const KINDS: Array<{ id: Kind; label: string }> = [
@@ -57,9 +68,12 @@ const KINDS: Array<{ id: Kind; label: string }> = [
   { id: 'talk', label: '交谈' },
   { id: 'wait', label: '跳过本轮' },
   { id: 'seek_cover', label: '寻找掩体' },
+  { id: 'economy', label: '经济回顾' },
+  { id: 'background', label: '背景' },
+  { id: 'tome_skim', label: '神话书' },
 ]
 
-const EFFECTS = ['缴械', '击倒', '抱摔', '拖拽', '持续劣势', '撞落', '推出窗外', '吸取属性']
+const EFFECTS = ['缴械', '击倒', '抱摔', '拖拽', '持续劣势', '撞落', '推出窗外', '吸取属性', '咬住', '挣脱咬住', '紧咬吸血']
 const FALL_EFFECTS = new Set(['撞落', '推出窗外'])
 const FLAG_LABEL: Record<string, string> = {
   disarmed: '缴械',
@@ -69,8 +83,32 @@ const FLAG_LABEL: Record<string, string> = {
   disadvantaged: '持续劣势',
   knocked_off: '撞落',
   through_window: '推出窗外',
+  bite_held: '被咬住',
+  bite_holding: '咬住不放',
 }
 const DRAIN_LABEL: Record<string, string> = { str: '力量', con: '体质', pow: 'POW', dex: '敏捷', app: '外貌' }
+const PLAYER_BACKGROUNDS = [
+  { value: 'appearance', label: '形象描述' },
+  { value: 'beliefs', label: '思想/信念' },
+  { value: 'significant_people', label: '重要之人' },
+  { value: 'meaningful_locations', label: '意义非凡之地' },
+  { value: 'treasured_possessions', label: '宝贵之物' },
+  { value: 'traits', label: '特质' },
+]
+const TOME_CHOICES = [
+  { value: 'ibon_en_incomplete', label: '伊波恩之书（英文残本）' },
+  { value: 'azathoth_and_others', label: '阿撒托斯及其他' },
+  { value: 'custom', label: '自填一本' },
+]
+const BACKGROUND_LABEL: Record<string, string> = {
+  ...Object.fromEntries(PLAYER_BACKGROUNDS.map((item) => [item.value, item.label])),
+  wounds_scars: '伤口&疤痕',
+  phobias_manias: '恐惧症&躁狂症',
+  mythos_tomes: '神话典籍',
+  spells_artifacts: '法术&魔法物品',
+  encounters: '第三类接触',
+}
+type BackgroundEntry = { id: string; category: string; text: string; source: string; locked: boolean }
 
 let logSequence = 0
 function logId(): string {
@@ -119,6 +157,7 @@ export default function Game() {
   const [talk, setTalk] = useState('我向门内看了一眼。')
   const [response, setResponse] = useState('反击')
   const [effect, setEffect] = useState('缴械')
+  const [foeActs, setFoeActs] = useState(false)
   const [defenderEffect, setDefenderEffect] = useState('击倒')
   const [disadvantageMode, setDisadvantageMode] = useState<'penalty_on_target' | 'bonus_vs_target'>('penalty_on_target')
   const [fallFeet, setFallFeet] = useState('')
@@ -158,8 +197,62 @@ export default function Game() {
   const [promoteAnchor, setPromoteAnchor] = useState(false)
   const [newKeyConnection, setNewKeyConnection] = useState('')
   const [cureChoice, setCureChoice] = useState('')
+  const [luck, setLuck] = useState(50)
+  const [habitFear, setHabitFear] = useState<Array<{ creature: string; lost: number; cap: number }>>([])
+  const [trainName, setTrainName] = useState('图书馆使用')
+  const [trainValue, setTrainValue] = useState(55)
+  const [creditRating, setCreditRating] = useState(41)
+  const [cashHeld, setCashHeld] = useState('80')
+  const [assetsHeld, setAssetsHeld] = useState('50')
+  const [spendingLevel, setSpendingLevel] = useState<number | null>(null)
+  const [livingStandard, setLivingStandard] = useState('')
+  const [economyOutcome, setEconomyOutcome] = useState('unchanged')
+  const [economyEra, setEconomyEra] = useState('1920s')
+  const [socialSecurity, setSocialSecurity] = useState(false)
+  const [targetBand, setTargetBand] = useState('自动')
+  const [economyHard, setEconomyHard] = useState(false)
+  const [backgroundEntries, setBackgroundEntries] = useState<BackgroundEntry[]>([])
+  const [backgroundCategory, setBackgroundCategory] = useState('traits')
+  const [backgroundText, setBackgroundText] = useState('')
+  const [backgroundFilter, setBackgroundFilter] = useState('全部')
+  const [selectedEntry, setSelectedEntry] = useState('')
+  const [tomeChoice, setTomeChoice] = useState('ibon_en_incomplete')
+  const [customTomeId, setCustomTomeId] = useState('custom_tome')
+  const [customTitle, setCustomTitle] = useState('')
+  const [customLanguage, setCustomLanguage] = useState('英语')
+  const [customSanLoss, setCustomSanLoss] = useState('1D4')
+  const [customCmi, setCustomCmi] = useState(1)
+  const [customCmf, setCustomCmf] = useState(3)
+  const [customRating, setCustomRating] = useState(12)
+  const [customWeeks, setCustomWeeks] = useState(1)
+  const [customHints, setCustomHints] = useState('')
+  const [languageValue, setLanguageValue] = useState(50)
+  const [tomeDifficulty, setTomeDifficulty] = useState('困难')
+  const [tomeRoll, setTomeRoll] = useState('')
+  const [tomeBeliever, setTomeBeliever] = useState(true)
+  const [tomeAbandon, setTomeAbandon] = useState(false)
+  const [spellName, setSpellName] = useState('时空门创建术')
+  const [mythosNow, setMythosNow] = useState(0)
+  const [sanMaxNow, setSanMaxNow] = useState(99)
+  const [heldTomes, setHeldTomes] = useState<TomeProgress[]>([])
+  const [heldSpells, setHeldSpells] = useState<string[]>([])
+  const [activeTome, setActiveTome] = useState<string | null>(null)
+  const [creature, setCreature] = useState('')
+  const [habitCap, setHabitCap] = useState(6)
   const [volley, setVolley] = useState(2)
   const [magazine, setMagazine] = useState<number | null>(null)
+  const [weapons, setWeapons] = useState<WeaponRow[]>([])
+  const [weaponEra, setWeaponEra] = useState('all')
+  const [bandIndex, setBandIndex] = useState(0)
+  const [foes, setFoes] = useState<FoeSummary[]>([])
+  const [weaponId, setWeaponId] = useState('keep')
+  const [foeId, setFoeId] = useState('keep')
+  const [fillMagazine, setFillMagazine] = useState(false)
+  const [weaponNote, setWeaponNote] = useState('')
+  const [turnLine, setTurnLine] = useState('')
+  const [encounterRound, setEncounterRound] = useState<number | null>(null)
+  const [encounterOrder, setEncounterOrder] = useState<string[]>([])
+  const [encounterActive, setEncounterActive] = useState('')
   const [sanityNow, setSanityNow] = useState(45)
   const [successLoss, setSuccessLoss] = useState('0')
   const [failureLoss, setFailureLoss] = useState('1D6')
@@ -175,6 +268,13 @@ export default function Game() {
   const lock = useRef(false)
 
   const waiting = useMemo(() => log.some((item) => item.type === 'pending'), [log])
+  const shownBackground = backgroundEntries.filter((entry) => {
+    if (backgroundFilter === '全部') return true
+    if (backgroundFilter === 'keeper') return entry.locked || entry.source === 'keeper'
+    return entry.category === backgroundFilter
+  })
+  const selectedRow = backgroundEntries.find((entry) => entry.id === selectedEntry)
+  const selectedLocked = !selectedRow || selectedRow.locked
 
   useEffect(() => {
     if (!requestedSession) return
@@ -252,8 +352,24 @@ export default function Game() {
         })
       }
     }
+    const listed = session.encounter?.foes
+    if (Array.isArray(listed) && listed[0]) {
+      const first = listed[0]
+      setOther((current) => personFromFoe(first, current))
+      if (typeof first.template === 'string' && first.template) setFoeId(first.template)
+    }
     setBoutRounds(typeof sheet.bout_rounds === 'number' ? sheet.bout_rounds : null)
     setBoard(session.combat_status && typeof session.combat_status === 'object' ? session.combat_status : {})
+    const enc = session.encounter
+    if (enc && typeof enc === 'object') {
+      setEncounterRound(typeof enc.round === 'number' ? enc.round : null)
+      setEncounterOrder(Array.isArray(enc.order) ? enc.order.filter((item): item is string => typeof item === 'string') : [])
+      setEncounterActive(typeof enc.active_index === 'number' ? String(enc.order?.[enc.active_index] ?? '') : '')
+    } else {
+      setEncounterRound(null)
+      setEncounterOrder([])
+      setEncounterActive('')
+    }
     setPhobias(Array.isArray(sheet.phobias) ? sheet.phobias : [])
     setManias(Array.isArray(sheet.manias) ? sheet.manias : [])
     setSymptomId(typeof sheet.symptom_id === 'string' ? sheet.symptom_id : '')
@@ -263,12 +379,29 @@ export default function Game() {
     if (sheet.treatment_care === 'asylum' || sheet.treatment_care === 'private') setCare(sheet.treatment_care)
     setMagazine(typeof sheet.magazine === 'number' ? sheet.magazine : null)
     setMarks(Array.isArray(sheet.skill_marks) ? sheet.skill_marks.filter((item): item is string => typeof item === 'string') : [])
+    setLuck(typeof sheet.stats.LUCK === 'number' ? sheet.stats.LUCK : 50)
+    setHabitFear(readHabitFear(sheet.habit_fear))
+    setCashHeld(typeof sheet.cash === 'number' ? String(sheet.cash) : '')
+    setAssetsHeld(typeof sheet.assets === 'number' ? String(sheet.assets) : '')
+    setSpendingLevel(typeof sheet.spending_level === 'number' ? sheet.spending_level : null)
+    setLivingStandard(typeof sheet.living_standard === 'string' ? sheet.living_standard : '')
+    setEconomyHard(sheet.economy_hard_times === true)
+    setBackgroundEntries(readBackground(sheet.background_entries))
+    setSanMaxNow(typeof sheet.san_max === 'number' ? sheet.san_max : 99)
+    setHeldTomes(readTomes(sheet.tomes))
+    setHeldSpells(Array.isArray(sheet.spells) ? sheet.spells.filter((item): item is string => typeof item === 'string') : [])
+    setActiveTome(typeof sheet.tome_study_active === 'string' && sheet.tome_study_active ? sheet.tome_study_active : null)
+    const mythosSkill = skillOf(sheet.skills ?? [], '克苏鲁神话')
+    if (typeof mythosSkill === 'number') setMythosNow(mythosSkill)
     const remembered: Record<string, number> = {}
     for (const skill of sheet.skills ?? []) {
       if (!skill || typeof skill !== 'object') continue
       const row = skill as { label?: unknown; name?: unknown; total?: unknown }
       const label = typeof row.label === 'string' && row.label.trim() ? row.label.trim() : typeof row.name === 'string' ? row.name.trim() : ''
-      if (label && typeof row.total === 'number') remembered[label] = row.total
+      if (label && typeof row.total === 'number') {
+        remembered[label] = row.total
+        if (label === '信用评级') setCreditRating(row.total)
+      }
     }
     setMarkValues(remembered)
     setPrefillNote(
@@ -278,26 +411,141 @@ export default function Game() {
     )
   }
 
+  useEffect(() => {
+    let cancelled = false
+    listFoes()
+      .then((foeRows) => {
+        if (!cancelled) setFoes(foeRows)
+      })
+      .catch((err: unknown) => {
+        if (!cancelled) setError(err instanceof Error ? err.message : '敌人目录载入失败')
+      })
+    return () => {
+      cancelled = true
+    }
+  }, [])
+
+  useEffect(() => {
+    let cancelled = false
+    listWeapons(weaponEra === 'all' ? undefined : weaponEra)
+      .then((weaponRows) => {
+        if (cancelled) return
+        setWeapons(weaponRows)
+        setWeaponId((current) => (current !== 'keep' && !weaponRows.some((row) => row.id === current) ? 'keep' : current))
+      })
+      .catch((err: unknown) => {
+        if (!cancelled) setError(err instanceof Error ? err.message : '武器目录载入失败')
+      })
+    return () => {
+      cancelled = true
+    }
+  }, [weaponEra])
+
+  async function equipWeapon(id: string) {
+    setWeaponId(id)
+    if (id === 'keep') {
+      setWeaponNote('')
+      return
+    }
+    const weapon = await getWeapon(id)
+    const bands = weapon.damage_bands ?? []
+    setBandIndex(0)
+    setPlayer((current) => ({
+      ...current,
+      damage: bands[0] || weapon.damage,
+      impaling: weapon.impaling,
+      malfunction: weapon.firearm ? weapon.malfunction : null,
+    }))
+    setMalfunction(weapon.firearm && typeof weapon.malfunction === 'number' ? weapon.malfunction : 0)
+    const capacity = weapon.capacity == null ? '' : `装弹量 ${weapon.capacity}。`
+    setWeaponNote(`${weapon.note} ${capacity}`.trim())
+    if (fillMagazine && weapon.firearm && typeof weapon.capacity === 'number') {
+      setMagazine(weapon.capacity)
+      if (sessionId) await updateSession(sessionId, { magazine: weapon.capacity })
+    }
+  }
+
+  async function loadFoe(id: string) {
+    setFoeId(id)
+    if (id === 'keep') return
+    const foe = await spawnFoe(id)
+    setOther((current) => personFromFoe(foe, current))
+    if (sessionId) {
+      await updateSession(sessionId, { encounter: { foes: [foe], notes: '' } })
+    }
+  }
+
+  async function showOrder() {
+    const order = await combatOrder([combatant(player, playerBonus), combatant(other)])
+    setTurnLine(order.length ? `行动顺序：${order.join(' → ')}` : '没有可排序的人')
+  }
+
+  function chooseBand(index: number) {
+    setBandIndex(index)
+    const row = weapons.find((item) => item.id === weaponId)
+    const band = row?.damage_bands?.[index]
+    if (band) setPlayer((current) => ({ ...current, damage: band }))
+  }
+
+  async function reload(load: 'full' | 'one') {
+    if (weaponId === 'keep') {
+      setError('先装备一件火器。')
+      return
+    }
+    const body: ActPayload = { kind: 'reload', click: false, llm, weapon_id: weaponId, load }
+    if (sessionId) body.session_id = sessionId
+    else if (magazine !== null) body.magazine = magazine
+    await send(body)
+  }
+
   function syncFromEvents(events: GameEvent[]) {
     for (const event of events) {
       if (event.event !== 'vitals') continue
       const people = event.data.people
       if (Array.isArray(people)) {
-        setPlayer((current) => {
+        const patch = (current: Person) => {
           const match = people.find((person) => {
             if (!person || typeof person !== 'object') return false
             return (person as { id?: unknown }).id === current.id
-          }) as { hp?: unknown } | undefined
+          }) as Record<string, unknown> | undefined
           if (!match || typeof match.hp !== 'number') return current
           const next = { ...current, hp: match.hp }
-          const row = match as Record<string, unknown>
           for (const key of ['str', 'con', 'pow', 'dex', 'app'] as const) {
-            if (typeof row[key] === 'number') next[key] = row[key]
+            if (typeof match[key] === 'number') next[key] = match[key]
           }
+          next.bite_held = match.bite_held === true
+          next.bite_holding = match.bite_holding === true
+          next.bite_holder_id = typeof match.bite_holder_id === 'string' ? match.bite_holder_id : undefined
+          next.bite_kind = typeof match.bite_kind === 'string' ? match.bite_kind : undefined
           return next
-        })
+        }
+        setPlayer(patch)
+        setOther(patch)
       }
       if (typeof event.data.san === 'number') setSanityNow(event.data.san)
+      if (typeof event.data.luck === 'number') setLuck(event.data.luck)
+      if (typeof event.data.credit === 'number') setCreditRating(event.data.credit)
+      if (typeof event.data.cash === 'number') setCashHeld(String(event.data.cash))
+      if (typeof event.data.assets === 'number') setAssetsHeld(String(event.data.assets))
+      if (typeof event.data.spending_level === 'number') setSpendingLevel(event.data.spending_level)
+      if (typeof event.data.living_standard === 'string') setLivingStandard(event.data.living_standard)
+      if (event.data.economy_hard_times === true) setEconomyHard(true)
+      if (Array.isArray(event.data.background_entries)) setBackgroundEntries(readBackground(event.data.background_entries))
+      if (typeof event.data.mythos === 'number') setMythosNow(event.data.mythos)
+      if (typeof event.data.san_max === 'number') setSanMaxNow(event.data.san_max)
+      if (Array.isArray(event.data.tomes)) setHeldTomes(readTomes(event.data.tomes))
+      if ('tome_study_active' in event.data) {
+        const next = event.data.tome_study_active
+        setActiveTome(typeof next === 'string' && next.trim() ? next.trim() : null)
+      }
+      if (Array.isArray(event.data.spells)) {
+        setHeldSpells(event.data.spells.filter((item): item is string => typeof item === 'string' && item.trim() !== ''))
+      }
+      if (Array.isArray(event.data.skill_marks_added)) {
+        const added = event.data.skill_marks_added.filter((item): item is string => typeof item === 'string' && item.trim() !== '')
+        if (added.length) setMarks((current) => [...current, ...added.filter((name) => !current.includes(name))])
+      }
+      if (Array.isArray(event.data.habit_fear)) setHabitFear(readHabitFear(event.data.habit_fear))
       if (typeof event.data.skill_mark === 'string' && event.data.skill_mark.trim()) {
         const name = event.data.skill_mark.trim()
         setMarks((current) => (current.includes(name) ? current : [...current, name]))
@@ -313,6 +561,9 @@ export default function Game() {
           const total = row.total
           setMarkValues((current) => ({ ...current, [name]: total }))
           if (name === skillName.trim()) setSkillValue(total)
+          if (name === trainName.trim()) setTrainValue(total)
+          if (name === '信用评级') setCreditRating(total)
+          if (name === '克苏鲁神话') setMythosNow(total)
         }
       }
       if (typeof event.data.underlying_insanity === 'boolean') setUnderlying(event.data.underlying_insanity)
@@ -336,6 +587,13 @@ export default function Game() {
       if (event.data.cover_penalty_on_shooter === true) {
         setHalfHidden(true)
         setBarrageRows((current) => current.map((row, index) => (index === 0 ? { ...row, halfHidden: true } : row)))
+      }
+      if (event.data.encounter && typeof event.data.encounter === 'object') {
+        const enc = event.data.encounter as Record<string, unknown>
+        const order = Array.isArray(enc.order) ? (enc.order as unknown[]).filter((item): item is string => typeof item === 'string') : []
+        setEncounterRound(typeof enc.round === 'number' ? enc.round : null)
+        setEncounterOrder(order)
+        setEncounterActive(typeof enc.active_index === 'number' ? String(order[enc.active_index] ?? '') : '')
       }
       if (typeof event.data.symptom_id === 'string') setSymptomId(event.data.symptom_id)
       rememberEntry(event.data.phobia_id, event.data.phobia_summary, setPhobias)
@@ -375,7 +633,7 @@ export default function Game() {
     }
   }
 
-  function payloadFor(click: boolean, extra: Partial<ActPayload> = {}): ActPayload {
+  function payloadFor(click: boolean, extra: Partial<ActPayload> = {}): ActPayload | null {
     const base: ActPayload = { kind, click, llm, ...extra }
     if (sessionId) base.session_id = sessionId
     if (kind === 'skill' || kind === 'melee' || kind === 'shot' || kind === 'maneuver') {
@@ -392,17 +650,30 @@ export default function Game() {
     if (kind === 'talk') return { ...base, text: talk }
     if (kind === 'wait') return base
     if (kind === 'seek_cover') return { ...base, actor: combatant(player), attacks_per_round: attacksPerRound }
-    if (kind === 'sanity') return { ...base, current: sanityNow, success: successLoss, failure: failureLoss }
+    if (kind === 'sanity') {
+      const name = creature.trim()
+      return {
+        ...base,
+        current: sanityNow,
+        success: successLoss,
+        failure: failureLoss,
+        ...(name ? { creature: name, habit_cap: habitCap, habit_fear: habitFear } : {}),
+      }
+    }
     if (kind === 'insight') return { ...base, intelligence, expand_tables: expandTables }
     const answer = kind === 'maneuver' ? response : response === '战技' ? '反击' : response
     if (kind === 'maneuver') {
+      const escape = effect === '挣脱咬住'
+      const foeBites = !escape && other.auto && (foeActs || effect === '咬住' || effect === '紧咬吸血')
+      const actor = foeBites ? combatant(other) : combatant(player, playerBonus)
+      const target = foeBites ? combatant(player, playerBonus) : combatant(other)
       const body: ActPayload = {
         ...base,
-        attacker: combatant(player, playerBonus),
-        defender: combatant(other),
-        response: answer,
+        attacker: actor,
+        defender: target,
+        response: escape ? '无' : answer,
         effect,
-        defender_effect: answer === '战技' ? defenderEffect : undefined,
+        defender_effect: !escape && answer === '战技' ? defenderEffect : undefined,
         bonus_dice: bonusDice,
         penalty_dice: penaltyDice,
       }
@@ -427,6 +698,7 @@ export default function Game() {
     if (kind === 'melee') return { ...base, attacker: combatant(player, playerBonus), defender: combatant(other), response: answer }
     if (kind === 'shot') {
       const body: ActPayload = { ...base, attacker: combatant(player, playerBonus), target: combatant(other), difficulty, bonus_dice: bonusDice, penalty_dice: penaltyDice }
+      if (magazine !== null) body.magazine = magazine
       if (shotMode === 'semiauto') return { ...body, kind: 'semiauto', shots: volley }
       if (shotMode === 'full_auto' || shotMode === 'short_burst') {
         const targets =
@@ -446,8 +718,12 @@ export default function Game() {
         }
         return autofire
       }
+      body.malfunction = malfunction
+      if (malfunction > 0) body.fault_kind = faultKind
       return body
     }
+    if (kind === 'tome_skim') return tomePayload('skim')
+    if (kind === 'encounter_start' || kind === 'encounter_next') return base
     return { ...base, actor: combatant(player, playerBonus), target: combatant(other) }
   }
 
@@ -458,6 +734,144 @@ export default function Game() {
       return body
     }
     body.entries = marks.map((label) => ({ label, value: markValues[label] ?? skillValue, marked: true }))
+    return body
+  }
+
+  function luckPayload(): ActPayload {
+    const body: ActPayload = { kind: 'luck_recover', click: false, llm, luck }
+    if (sessionId) body.session_id = sessionId
+    return body
+  }
+
+  function habitPayload(): ActPayload {
+    const body: ActPayload = { kind: 'habit_fear', click: false, llm, habit_fear: habitFear }
+    if (sessionId) body.session_id = sessionId
+    return body
+  }
+
+  function backgroundPayload(op: string): ActPayload | null {
+    const body: ActPayload = {
+      kind: 'background',
+      click: false,
+      llm,
+      op,
+      category: backgroundCategory,
+      text: backgroundText.trim(),
+      entry_id: selectedEntry,
+    }
+    if (!sessionId) {
+      body.entries = backgroundEntries
+      body.key_connection = keyConnection.trim()
+    } else {
+      body.session_id = sessionId
+    }
+    if (op !== 'add' && op !== 'clear_key' && !selectedEntry) {
+      setError('先选定一条背景')
+      return null
+    }
+    if ((op === 'add' || op === 'update') && backgroundText.trim() === '') {
+      setError('背景条目需要正文')
+      return null
+    }
+    return body
+  }
+
+  function tomePayload(op: 'skim' | 'study' | 'learn'): ActPayload | null {
+    const custom = tomeChoice === 'custom'
+    const tomeId = custom ? customTomeId.trim() : tomeChoice
+    if (!tomeId) {
+      setError('要指定一本神话书')
+      return null
+    }
+    if (op === 'learn' && spellName.trim() === '') {
+      setError('要指定想学的法术')
+      return null
+    }
+    const rollText = tomeRoll.trim()
+    let roll: number | undefined
+    if (rollText !== '') {
+      const parsed = Number(rollText)
+      if (!Number.isInteger(parsed) || parsed < 1 || parsed > 100) {
+        setError('出目须为 1–100')
+        return null
+      }
+      roll = parsed
+    }
+    const body: ActPayload = {
+      kind: op === 'skim' ? 'tome_skim' : op === 'study' ? 'tome_study' : 'learn_spell',
+      click: false,
+      llm,
+      tome_id: tomeId,
+      language: custom ? customLanguage.trim() : '英语',
+      believer: tomeBeliever,
+      abandon: tomeAbandon,
+      read_difficulty: tomeDifficulty,
+      language_value: languageValue,
+      spell_name: spellName.trim(),
+      intelligence,
+      san: sanityNow,
+      san_max: sanMaxNow,
+      mythos: mythosNow,
+      ...(roll !== undefined ? { roll } : {}),
+    }
+    if (custom) {
+      body.title = customTitle.trim()
+      body.san_loss = customSanLoss.trim()
+      body.cmi = customCmi
+      body.cmf = customCmf
+      body.mythos_rating = customRating
+      body.study_weeks = customWeeks
+      body.spell_hints = customHints.split(/[,，]/).map((item) => item.trim()).filter(Boolean)
+    }
+    if (sessionId) body.session_id = sessionId
+    else {
+      body.tomes = heldTomes
+      body.spells = heldSpells
+      body.tome_study_active = activeTome
+    }
+    return body
+  }
+
+  function economyPayload(): ActPayload | null {
+    const body: ActPayload = {
+      kind: 'economy',
+      click: false,
+      llm,
+      outcome: economyOutcome,
+      era: economyEra,
+      social_security: socialSecurity,
+      credit: creditRating,
+    }
+    if (targetBand !== '自动') body.target_band = targetBand
+    if (sessionId) {
+      body.session_id = sessionId
+      return body
+    }
+    const cash = readMoney(cashHeld)
+    const assets = readMoney(assetsHeld)
+    if (cashHeld.trim() !== '' && cash === null) {
+      setError('现金要填非负数字')
+      return null
+    }
+    if (assetsHeld.trim() !== '' && assets === null) {
+      setError('其他资产要填非负数字')
+      return null
+    }
+    if (cash !== null) body.cash = cash
+    if (assets !== null) body.assets = assets
+    return body
+  }
+
+  function trainingPayload(): ActPayload {
+    const body: ActPayload = {
+      kind: 'training',
+      click: false,
+      llm,
+      skill_label: trainName.trim(),
+      skill_value: trainValue,
+      months: 4,
+    }
+    if (sessionId) body.session_id = sessionId
     return body
   }
 
@@ -680,6 +1094,12 @@ export default function Game() {
               <Field label="失败损失" hint="例如 1D6 或 1D4+1">
                 <Input value={failureLoss} onChange={(event) => setFailureLoss(event.target.value)} />
               </Field>
+              <Field label="神话存在" hint="留空则这次理智损失不进习惯恐惧账本。">
+                <Input aria-label="神话存在" value={creature} onChange={(event) => setCreature(event.target.value)} placeholder="例如深潜者" />
+              </Field>
+              <Field label="这种存在的上限" hint="例如深潜者 0/1D6 的上限是 6。已有账本时沿用原来的上限。">
+                <NumberStepper label="这种存在的上限" value={habitCap} max={99} onChange={setHabitCap} />
+              </Field>
             </div>
           ) : null}
           {kind === 'insight' ? (
@@ -695,13 +1115,18 @@ export default function Game() {
           {kind === 'maneuver' ? (
             <div className="flex flex-col gap-3">
               <div className="grid gap-3 sm:grid-cols-2">
-                <Field label="效果" hint="缴械、击倒、抱摔和拖拽不另造成伤害。新效果只在你填了对应参数时才结算坠落或吸取。">
+                <Field label="效果" hint="缴械、击倒、抱摔和拖拽不另造成伤害。咬住当回合扣 1D4。挣脱是对抗力量。新效果只在你填了对应参数时才结算坠落或吸取。">
                   <Choice label="效果" value={effect} onChange={setEffect} options={EFFECTS.map((name) => ({ value: name, label: name }))} />
                 </Field>
                 <Field label="对方回应">
                   <Choice label="对方回应" value={response} onChange={setResponse} options={['反击', '闪避', '战技', '无'].map((name) => ({ value: name, label: name }))} />
                 </Field>
-                {response === '战技' ? (
+                {other.auto ? (
+                  <CheckRow checked={foeActs} onChange={setFoeActs}>
+                    由对方发动（食尸鬼咬人时勾上）
+                  </CheckRow>
+                ) : null}
+                {response === '战技' && effect !== '挣脱咬住' ? (
                   <Field label="对方的战技" hint="对方若以战技回应，成功时用这个效果，不造成伤害。">
                     <Choice label="对方的战技" value={defenderEffect} onChange={setDefenderEffect} options={EFFECTS.map((name) => ({ value: name, label: name }))} />
                   </Field>
@@ -750,7 +1175,7 @@ export default function Game() {
                     />
                   </Field>
                   {shotMode === 'semiauto' ? (
-                    <Field label="发数" hint="没有武器表，这里最多 3 发。弹匣不够时，后面的发数不会打出去。">
+                    <Field label="发数" hint="手枪子集最多 3 发。弹匣不够时，后面的发数不会打出去。">
                       <NumberStepper label="发数" value={volley} min={1} max={3} onChange={setVolley} />
                     </Field>
                   ) : null}
@@ -775,14 +1200,14 @@ export default function Game() {
                       />
                     </Field>
                   ) : null}
-                  {shotMode === 'full_auto' || shotMode === 'short_burst' ? (
+                  {shotMode === 'single' || shotMode === 'full_auto' || shotMode === 'short_burst' ? (
                     <>
                       {shotMode === 'short_burst' ? (
                         <CheckRow checked={halfHidden} onChange={setHalfHidden}>
                           目标半遮掩
                         </CheckRow>
                       ) : null}
-                      <Field label="故障值" hint="0 表示这支枪不故障。出目达到这个值就停火，后面的组不打。">
+                      <Field label="故障值" hint={shotMode === 'single' ? '0 表示不检查。单发用这一发的攻击骰，达到这个值就停火，并扣掉这一发。' : '0 表示这支枪不故障。出目达到这个值就停火，后面的组不打。'}>
                         <NumberStepper label="故障值" value={malfunction} max={100} onChange={setMalfunction} />
                       </Field>
                       {malfunction > 0 ? (
@@ -803,9 +1228,104 @@ export default function Game() {
                   <Field label="射击难度">
                     <Choice label="射击难度" value={difficulty} onChange={setDifficulty} options={['常规', '困难', '极难'].map((item) => ({ value: item, label: item }))} />
                   </Field>
-                  {magazine !== null ? <p className="text-sm text-muted-foreground">当前弹匣 {magazine} 发。这一轮全部结算后才会减少。</p> : null}
+                  {magazine !== null ? <p className="text-sm text-muted-foreground">当前弹匣 {magazine} 发。这一轮全部结算后才会减少。命中不会自动装填。</p> : null}
+                  {weapons.find((row) => row.id === weaponId)?.firearm ? (
+                    <div className="flex gap-2">
+                      <Button type="button" variant="outline" disabled={busy} onClick={() => { reload('full').catch((err: unknown) => setError(err instanceof Error ? err.message : '装弹失败')) }}>装满</Button>
+                      <Button type="button" variant="outline" disabled={busy} onClick={() => { reload('one').catch((err: unknown) => setError(err instanceof Error ? err.message : '装弹失败')) }}>塞 1 发</Button>
+                    </div>
+                  ) : null}
                 </div>
               ) : null}
+              <div className="flex flex-col gap-3">
+                <Field label="时代" hint="不认识的时代在接口上是空列表。徒手带 any，每个时代都能选。">
+                  <Choice
+                    label="时代"
+                    value={weaponEra}
+                    onChange={setWeaponEra}
+                    options={[
+                      { value: 'all', label: '全部时代' },
+                      { value: '1920s', label: '1920s' },
+                      { value: 'modern', label: '现代' },
+                      { value: 'postwar', label: '二战后' },
+                    ]}
+                  />
+                </Field>
+                <Field label="装备武器" hint={weaponNote || '套用伤害和贯穿。火器不加伤害加值。默认不改已有弹匣。'}>
+                  <Choice
+                    label="装备武器"
+                    value={weaponId}
+                    onChange={(value) => {
+                      equipWeapon(value).catch((err: unknown) => setError(err instanceof Error ? err.message : '武器载入失败'))
+                    }}
+                    options={[{ value: 'keep', label: '不更换武器' }, ...weapons.map((row) => ({ value: row.id, label: row.name }))]}
+                  />
+                </Field>
+                {(weapons.find((row) => row.id === weaponId)?.damage_bands?.length ?? 0) > 1 ? (
+                  <Field label="距离档" hint="近、中、远用武器表上的伤害，不在页面上现算。">
+                    <Choice
+                      label="距离档"
+                      value={String(bandIndex)}
+                      onChange={(value) => chooseBand(Number(value))}
+                      options={(weapons.find((row) => row.id === weaponId)?.damage_bands ?? []).map((band, index) => ({
+                        value: String(index),
+                        label: `${['近', '中', '远'][index] ?? `第${index + 1}档`} · ${band}`,
+                      }))}
+                    />
+                  </Field>
+                ) : null}
+                <CheckRow checked={fillMagazine} onChange={setFillMagazine}>
+                  按武器装弹量写入弹匣
+                </CheckRow>
+                <Field label="载入敌人" hint="用平均值填对方。食尸鬼的枪械伤害会自动减半。咬住在战技里发动。">
+                  <Choice
+                    label="载入敌人"
+                    value={foeId}
+                    onChange={(value) => {
+                      loadFoe(value).catch((err: unknown) => setError(err instanceof Error ? err.message : '敌人载入失败'))
+                    }}
+                    options={[{ value: 'keep', label: '不载入敌人' }, ...foes.map((row) => ({ value: row.id, label: row.name }))]}
+                  />
+                </Field>
+                <Button
+                  type="button"
+                  variant="outline"
+                  onClick={() => {
+                    showOrder().catch((err: unknown) => setError(err instanceof Error ? err.message : '行动顺序失败'))
+                  }}
+                >
+                  本轮行动顺序
+                </Button>
+                {turnLine ? <p className="text-sm text-muted-foreground">{turnLine}</p> : null}
+                {encounterRound === null ? (
+                  <Button
+                    type="button"
+                    variant="outline"
+                    disabled={busy || waiting || !sessionId || !foeId || foeId === 'keep'}
+                    onClick={() => {
+                      send({ kind: 'encounter_start', session_id: sessionId ?? undefined, llm: false }).catch((err: unknown) => setError(err instanceof Error ? err.message : '开始遭遇失败'))
+                    }}
+                  >
+                    开始遭遇
+                  </Button>
+                ) : (
+                  <div className="flex flex-col gap-2 rounded-md border border-border p-3">
+                    <p className="text-sm">第 {encounterRound} 轮</p>
+                    <p className="text-sm text-muted-foreground">顺序：{encounterOrder.join(' → ') || '—'}</p>
+                    <p className="text-sm">当前行动者：{encounterActive || '—'}</p>
+                    <Button
+                      type="button"
+                      variant="outline"
+                      disabled={busy || waiting || !sessionId}
+                      onClick={() => {
+                        send({ kind: 'encounter_next', session_id: sessionId ?? undefined, llm: false }).catch((err: unknown) => setError(err instanceof Error ? err.message : '推进遭遇失败'))
+                      }}
+                    >
+                      下一行动者
+                    </Button>
+                  </div>
+                )}
+              </div>
               <Sheet>
                 <SheetTrigger asChild>
                   <Button type="button" variant="outline">人物：{player.id} 生命 {player.hp} · {other.id} 生命 {other.hp}</Button>
@@ -891,10 +1411,274 @@ export default function Game() {
             </Button>
           </div>
           <div className="flex flex-col gap-3 rounded-md border border-border p-3">
+            <p className="text-sm text-muted-foreground">每次聚会之后可以做一次幸运回复。出目大于当前幸运时，服务端加 1D10，不超过 99。这里不花费幸运。</p>
+            <Field label="当前幸运">
+              <NumberStepper label="当前幸运" value={luck} max={99} onChange={setLuck} />
+            </Field>
+            <Button disabled={busy || waiting} onClick={() => void send(luckPayload())}>
+              幸运回复
+            </Button>
+          </div>
+          <div className="flex flex-col gap-3 rounded-md border border-border p-3">
+            <p className="text-sm text-muted-foreground">习惯恐惧按存在记账。累计达到上限后再遭遇不再扣理智。幕间每种各减 1。理智检定里填了存在名字才会记入。</p>
+            {habitFear.length === 0 ? <p className="text-sm">还没有习惯恐惧账本。</p> : (
+              <ul className="text-sm">
+                {habitFear.map((row) => (
+                  <li key={row.creature}>{row.creature} 已损失 {row.lost} / 上限 {row.cap}</li>
+                ))}
+              </ul>
+            )}
+            <Button disabled={busy || waiting || habitFear.length === 0} onClick={() => void send(habitPayload())}>
+              习惯恐惧消退
+            </Button>
+          </div>
+          <div className="flex flex-col gap-3 rounded-md border border-border p-3">
+            <p className="text-sm text-muted-foreground">声明已经练了大约四个月。只对这一项做一次成长检定。成功由服务端加 1D10，可以超过 100，不另加理智。神话和信用评级不能训练。</p>
+            <Field label="训练技能">
+              <Input aria-label="训练技能" value={trainName} onChange={(event) => setTrainName(event.target.value)} />
+            </Field>
+            <Field label="当前技能值">
+              <NumberStepper label="当前技能值" value={trainValue} max={200} onChange={setTrainValue} />
+            </Field>
+            <Button disabled={busy || waiting || trainName.trim() === ''} onClick={() => void send(trainingPayload())}>
+              四月训练
+            </Button>
+          </div>
+          <div className="flex flex-col gap-3 rounded-md border border-border p-3">
+            <p className="text-sm text-muted-foreground">幕间经济回顾。结果由守秘人选定，骰点在服务端，这里没有待掷。现金按结算后的信用评级加入余额。不逐笔记日常开销。</p>
+            <p className="text-sm">
+              信用评级 {creditRating}。现金 {cashHeld.trim() === '' ? '尚未入账' : cashHeld}。其他资产 {assetsHeld.trim() === '' ? '尚未入账' : assetsHeld}。
+              {spendingLevel === null ? '' : ` 消费水平 ${spendingLevel}。`}
+              {livingStandard ? ` 生活水平 ${livingStandard}。` : ''}
+            </p>
+            {economyHard ? <p className="text-sm text-muted-foreground">已经经历过厄运缠身。这里不会自动再做一次回顾。</p> : null}
+            <Field label="回顾结果">
+              <Choice
+                label="回顾结果"
+                value={economyOutcome}
+                onChange={setEconomyOutcome}
+                options={[
+                  { value: 'struck_rich', label: '我发家了' },
+                  { value: 'improved', label: '局势好转' },
+                  { value: 'unchanged', label: '生活如常' },
+                  { value: 'belt_tightening', label: '勒紧腰带' },
+                  { value: 'selling_assets', label: '变卖家产' },
+                  { value: 'hard_times', label: '厄运缠身' },
+                  { value: 'ruined', label: '失败破产' },
+                ]}
+              />
+            </Field>
+            <Field label="时代" hint="默认 1920 年代。">
+              <Choice
+                label="时代"
+                value={economyEra}
+                onChange={setEconomyEra}
+                options={[
+                  { value: '1920s', label: '1920 年代' },
+                  { value: 'modern', label: '现代' },
+                ]}
+              />
+            </Field>
+            {sessionId ? (
+              <p className="text-sm text-muted-foreground">已加载会话时，以角色卡上的信用评级、现金和其他资产为准。</p>
+            ) : (
+              <>
+                <Field label="信用评级">
+                  <NumberStepper label="信用评级" value={creditRating} max={99} onChange={setCreditRating} />
+                </Field>
+                <Field label="现金" hint="留空表示角色卡上还没有这笔钱，按表填初值。">
+                  <Input aria-label="现金" value={cashHeld} onChange={(event) => setCashHeld(event.target.value)} />
+                </Field>
+                <Field label="其他资产">
+                  <Input aria-label="其他资产" value={assetsHeld} onChange={(event) => setAssetsHeld(event.target.value)} />
+                </Field>
+              </>
+            )}
+            <Field label="发家目标档" hint="只有「我发家了」会用到。自动按已经够到的更高一档。">
+              <Choice
+                label="发家目标档"
+                value={targetBand}
+                onChange={setTargetBand}
+                options={[
+                  { value: '自动', label: '自动' },
+                  { value: '贫穷', label: '贫穷' },
+                  { value: '标准', label: '标准' },
+                  { value: '小康', label: '小康' },
+                  { value: '富裕', label: '富裕' },
+                  { value: '豪富', label: '豪富' },
+                ]}
+              />
+            </Field>
+            <CheckRow checked={socialSecurity} onChange={setSocialSecurity}>
+              厄运缠身时有社会保障
+            </CheckRow>
+            <Button
+              disabled={busy || waiting}
+              onClick={() => {
+                const payload = economyPayload()
+                if (payload) void send(payload)
+              }}
+            >
+              经济回顾
+            </Button>
+          </div>
+          <div className="flex flex-col gap-3 rounded-md border border-border p-3">
+            <p className="text-sm text-muted-foreground">幕间可以增改自己的背景。伤口、恐惧、神话书和守秘人写下的条目不能在这里改。恐惧和躁狂仍要走精神分析消除。</p>
+            <p className="text-sm">关键连接：{keyConnection.trim() ? keyConnection : '还没有'}</p>
+            <Field label="查看">
+              <Choice
+                label="查看"
+                value={backgroundFilter}
+                onChange={setBackgroundFilter}
+                options={[{ value: '全部', label: '全部' }, ...PLAYER_BACKGROUNDS, { value: 'keeper', label: '守秘人条目' }]}
+              />
+            </Field>
+            {shownBackground.length === 0 ? <p className="text-sm">这一栏还是空的。</p> : (
+              <ul className="flex flex-col gap-2">
+                {shownBackground.map((entry) => (
+                  <li key={entry.id}>
+                    <Button
+                      variant={entry.id === selectedEntry ? 'secondary' : 'outline'}
+                      className="h-auto w-full justify-start whitespace-normal text-left"
+                      onClick={() => {
+                        setSelectedEntry(entry.id)
+                        setBackgroundText(entry.text)
+                        if (PLAYER_BACKGROUNDS.some((item) => item.value === entry.category)) setBackgroundCategory(entry.category)
+                      }}
+                    >
+                      {BACKGROUND_LABEL[entry.category] ?? entry.category}
+                      {entry.locked ? ' · 锁定' : ''}
+                      ：{entry.text}
+                    </Button>
+                  </li>
+                ))}
+              </ul>
+            )}
+            <Field label="种类">
+              <Choice label="种类" value={backgroundCategory} onChange={setBackgroundCategory} options={PLAYER_BACKGROUNDS} />
+            </Field>
+            <Field label="正文">
+              <Textarea aria-label="背景正文" value={backgroundText} onChange={(event) => setBackgroundText(event.target.value)} />
+            </Field>
+            <div className="flex flex-wrap gap-2">
+              <Button disabled={busy || waiting} onClick={() => { const payload = backgroundPayload('add'); if (payload) void send(payload) }}>
+                添加条目
+              </Button>
+              <Button disabled={busy || waiting || selectedLocked} onClick={() => { const payload = backgroundPayload('update'); if (payload) void send(payload) }}>
+                保存修改
+              </Button>
+              <Button disabled={busy || waiting || selectedLocked} onClick={() => { const payload = backgroundPayload('delete'); if (payload) void send(payload) }}>
+                删除这条
+              </Button>
+              <Button disabled={busy || waiting || !selectedEntry} onClick={() => { const payload = backgroundPayload('set_key'); if (payload) void send(payload) }}>
+                标为关键连接
+              </Button>
+              <Button disabled={busy || waiting || keyConnection.trim() === ''} onClick={() => { const payload = backgroundPayload('clear_key'); if (payload) void send(payload) }}>
+                清空关键连接
+              </Button>
+            </div>
+          </div>
+          <div className="flex flex-col gap-3 rounded-md border border-border p-3">
+            <p className="text-sm text-muted-foreground">神话书先泛读，再精读，也可以学泛读提示过的法术。泛读要过语言检定，缺出目就停在「掷骰」。精读没有玩家骰。学法术是困难智力。相信者的理智损失由服务端掷。这里不施法。</p>
+            <p className="text-sm">
+              克苏鲁神话 {mythosNow}。理智 {sanityNow}。最大理智 {sanMaxNow}。
+              已学法术：{heldSpells.length ? heldSpells.join('、') : '还没有'}。
+              {activeTome ? ` 正在研究 ${heldTomes.find((item) => item.tome_id === activeTome)?.title ?? activeTome}。` : ''}
+            </p>
+            <Field label="书">
+              <Choice label="书" value={tomeChoice} onChange={setTomeChoice} options={TOME_CHOICES} />
+            </Field>
+            {tomeChoice === 'ibon_en_incomplete' ? <p className="text-sm">样例：英语残本，泛读 +3，精读 +8，神话等级 33，32 周。法术提示：时空门创建术、刀具附魔术。</p> : null}
+            {tomeChoice === 'azathoth_and_others' ? <p className="text-sm">短测样例：英语，泛读 +1，精读 +3，神话等级 12，1 周。没有法术提示。</p> : null}
+            {tomeChoice === 'custom' ? (
+              <>
+                <Field label="书号">
+                  <Input aria-label="书号" value={customTomeId} onChange={(event) => setCustomTomeId(event.target.value)} />
+                </Field>
+                <Field label="书名">
+                  <Input aria-label="书名" value={customTitle} onChange={(event) => setCustomTitle(event.target.value)} />
+                </Field>
+                <Field label="语言">
+                  <Input aria-label="语言" value={customLanguage} onChange={(event) => setCustomLanguage(event.target.value)} />
+                </Field>
+                <Field label="理智损失骰式">
+                  <Input aria-label="理智损失骰式" value={customSanLoss} onChange={(event) => setCustomSanLoss(event.target.value)} />
+                </Field>
+                <Field label="泛读点数">
+                  <NumberStepper label="泛读点数" value={customCmi} max={99} onChange={setCustomCmi} />
+                </Field>
+                <Field label="精读点数">
+                  <NumberStepper label="精读点数" value={customCmf} max={99} onChange={setCustomCmf} />
+                </Field>
+                <Field label="神话等级">
+                  <NumberStepper label="神话等级" value={customRating} max={100} onChange={setCustomRating} />
+                </Field>
+                <Field label="精读周数">
+                  <NumberStepper label="精读周数" value={customWeeks} max={520} onChange={setCustomWeeks} />
+                </Field>
+                <Field label="法术提示" hint="用逗号分开。">
+                  <Input aria-label="法术提示" value={customHints} onChange={(event) => setCustomHints(event.target.value)} />
+                </Field>
+              </>
+            ) : null}
+            {sessionId ? <p className="text-sm text-muted-foreground">已加载会话时，以角色卡上的神话、理智、语言技能和书的进度为准。</p> : null}
+            <Field label="语言技能">
+              <NumberStepper label="语言技能" value={languageValue} max={200} onChange={setLanguageValue} />
+            </Field>
+            <Field label="阅读难度">
+              <Choice
+                label="阅读难度"
+                value={tomeDifficulty}
+                onChange={setTomeDifficulty}
+                options={[
+                  { value: '常规', label: '常规' },
+                  { value: '困难', label: '困难' },
+                  { value: '极难', label: '极难' },
+                ]}
+              />
+            </Field>
+            <Field label="语言或智力出目" hint="留空则泛读和学法术会停在掷骰。精读不用这个出目。">
+              <Input aria-label="语言或智力出目" value={tomeRoll} onChange={(event) => setTomeRoll(event.target.value)} />
+            </Field>
+            <Field label="法术名">
+              <Input aria-label="法术名" value={spellName} onChange={(event) => setSpellName(event.target.value)} />
+            </Field>
+            <CheckRow checked={tomeBeliever} onChange={setTomeBeliever}>
+              相信书中的内容
+            </CheckRow>
+            <CheckRow checked={tomeAbandon} onChange={setTomeAbandon}>
+              放下当前这本书，改研究这一本
+            </CheckRow>
+            <div className="flex flex-wrap gap-2">
+              <Button disabled={busy || waiting} onClick={() => { const payload = tomePayload('skim'); if (payload) void send(payload) }}>
+                泛读
+              </Button>
+              <Button disabled={busy || waiting} onClick={() => { const payload = tomePayload('study'); if (payload) void send(payload) }}>
+                精读
+              </Button>
+              <Button disabled={busy || waiting} onClick={() => { const payload = tomePayload('learn'); if (payload) void send(payload) }}>
+                学法术
+              </Button>
+            </div>
+          </div>
+          <div className="flex flex-col gap-3 rounded-md border border-border p-3">
             <p className="text-sm text-muted-foreground">自救选一条背景当支柱。先做理智检定。失败失去 1 点，成功由服务端加 1D6。恐惧、躁狂、创伤和神话不能当支柱。</p>
             <Field label="心理支柱">
               <Input aria-label="心理支柱" value={anchor} onChange={(event) => setAnchor(event.target.value)} />
             </Field>
+            {backgroundEntries.length > 0 ? (
+              <Field label="从背景选用" hint="选一条会填进上面的支柱。也可以继续手写。">
+                <Choice
+                  label="从背景选用"
+                  value="手填"
+                  onChange={(value) => {
+                    const found = backgroundEntries.find((entry) => entry.id === value)
+                    if (found) setAnchor(found.text)
+                  }}
+                  options={[{ value: '手填', label: '手写' }, ...backgroundEntries.filter((entry) => !entry.locked).map((entry) => ({ value: entry.id, label: entry.text }))]}
+                />
+              </Field>
+            ) : null}
             <Field label="关键连接" hint="动用它时，理智检定有 1 枚奖励骰。成功可脱离潜在疯狂；失败则失去它。">
               <Input aria-label="关键连接" value={keyConnection} onChange={(event) => setKeyConnection(event.target.value)} />
             </Field>
@@ -931,7 +1715,7 @@ export default function Game() {
             <p className="text-sm text-muted-foreground">临时疯狂发作中，本轮无法主动攻击或使用战技。还剩 {boutRounds} 轮。交谈、技能、理智、智力和治疗仍可提交；要减少轮数请选「跳过本轮」。</p>
           ) : null}
           <div className="flex flex-wrap gap-2">
-            <Button disabled={busy || waiting || combatLocked} onClick={() => void send(payloadFor(false))}>
+            <Button disabled={busy || waiting || combatLocked} onClick={() => { const payload = payloadFor(false); if (payload) void send(payload) }}>
               {kind === 'wait' ? '跳过本轮' : '提交行动'}
             </Button>
             <Button variant="secondary" onClick={prefill}>
@@ -1041,6 +1825,79 @@ function growthNames(data: Record<string, unknown>): string {
   return names.length ? `：${names.join('、')}` : ''
 }
 
+function readTomes(value: unknown): TomeProgress[] {
+  if (!Array.isArray(value)) return []
+  return value.filter((item): item is TomeProgress => {
+    if (!item || typeof item !== 'object') return false
+    const row = item as TomeProgress
+    return typeof row.tome_id === 'string' && typeof row.title === 'string'
+  })
+}
+
+function readBackground(value: unknown): BackgroundEntry[] {
+  if (!Array.isArray(value)) return []
+  const rows: BackgroundEntry[] = []
+  for (const item of value) {
+    if (!item || typeof item !== 'object') continue
+    const row = item as { id?: unknown; category?: unknown; text?: unknown; source?: unknown; locked?: unknown }
+    if (typeof row.id !== 'string' || typeof row.category !== 'string' || typeof row.text !== 'string') continue
+    if (!row.id.trim() || !row.text.trim()) continue
+    rows.push({
+      id: row.id,
+      category: row.category,
+      text: row.text,
+      source: row.source === 'keeper' ? 'keeper' : 'player',
+      locked: row.locked === true || row.source === 'keeper',
+    })
+  }
+  return rows
+}
+
+function readHabitFear(value: unknown): Array<{ creature: string; lost: number; cap: number }> {
+  if (!Array.isArray(value)) return []
+  const rows: Array<{ creature: string; lost: number; cap: number }> = []
+  for (const item of value) {
+    if (!item || typeof item !== 'object') continue
+    const row = item as { creature?: unknown; lost?: unknown; cap?: unknown }
+    if (typeof row.creature !== 'string' || !row.creature.trim()) continue
+    if (typeof row.lost !== 'number' || typeof row.cap !== 'number') continue
+    rows.push({ creature: row.creature.trim(), lost: row.lost, cap: row.cap })
+  }
+  return rows
+}
+
+function readMoney(text: string): number | null {
+  const trimmed = text.trim()
+  if (!trimmed) return null
+  const value = Number(trimmed)
+  if (!Number.isFinite(value) || value < 0) return null
+  return value
+}
+
+function habitLines(data: Record<string, unknown>): string[] {
+  return readHabitFear(data.habit_fear).map((row) => `${row.creature} 已损失 ${row.lost} / 上限 ${row.cap}`)
+}
+
+function economyLine(data: Record<string, unknown>): string | null {
+  if (typeof data.credit !== 'number' || typeof data.cash !== 'number') return null
+  const delta = typeof data.credit_delta === 'number' ? data.credit_delta : 0
+  const sign = delta > 0 ? `+${delta}` : String(delta)
+  const band = typeof data.living_standard === 'string' && data.living_standard ? data.living_standard : ''
+  const spend = typeof data.spending_level === 'number' ? `消费水平 ${data.spending_level}` : ''
+  const assets = typeof data.assets === 'number' ? `其他资产 ${data.assets}` : ''
+  const rolls = Array.isArray(data.economy_rolls) && data.economy_rolls.length ? `服务端骰 ${data.economy_rolls.join('、')}` : ''
+  return [`信用评级 ${data.credit}（${sign}）`, `现金 ${data.cash}`, assets, spend, band, rolls].filter(Boolean).join(' · ')
+}
+
+function trainingLine(data: Record<string, unknown>): string | null {
+  const row = data.training
+  if (!row || typeof row !== 'object') return null
+  const item = row as { label?: unknown; total?: unknown; gain?: unknown; improved?: unknown }
+  if (typeof item.label !== 'string' || typeof item.total !== 'number') return null
+  if (item.improved) return `${item.label} 训练后 ${item.total}${typeof item.gain === 'number' ? `（+${item.gain}）` : ''}`
+  return `${item.label} 训练没有成长，仍是 ${item.total}`
+}
+
 function developmentLines(data: Record<string, unknown>): string[] {
   if (!Array.isArray(data.development)) return []
   return data.development.flatMap((item) => {
@@ -1078,6 +1935,8 @@ function ManeuverNote({ data }: { data: unknown }) {
     characteristic?: unknown
     drained?: unknown
     remaining?: unknown
+    bite_held?: unknown
+    bite_cleared?: unknown
   }
   const unsupported = Array.isArray(row.unsupported) ? row.unsupported.map((item) => String(item)).join('、') : ''
   const mode = row.disadvantage_mode === 'bonus_vs_target' ? '盟友对该目标 1 奖励' : row.disadvantage_mode === 'penalty_on_target' ? '目标承受 1 惩罚' : ''
@@ -1089,6 +1948,8 @@ function ManeuverNote({ data }: { data: unknown }) {
       {typeof row.reason === 'string' && row.reason ? ` · ${row.reason}` : ''}
       {mode ? ` · ${mode}` : ''}
       {drained ? ` · ${drained}` : ''}
+      {row.bite_held ? ' · 咬住不放' : ''}
+      {row.bite_cleared ? ' · 已挣脱' : ''}
       {unsupported ? ` · 尚未做成：${unsupported}` : ''}
     </p>
   )
@@ -1118,8 +1979,10 @@ function LogCard({
       <article className="space-y-1 rounded-md border border-border bg-muted/40 p-3 text-sm">
         <header>出目</header>
         <p>
-          {item.data.kind === '幕间成长'
+          {item.data.kind === '幕间成长' || item.data.kind === '训练'
             ? `${String(item.data.skill ?? '技能')} ${String(item.data.roll ?? '')}${item.data.improved ? ` · +${String(item.data.gain)} → ${String(item.data.total)}` : ' · 没有成长'}`
+            : item.data.kind === '幸运回复'
+              ? `幸运回复 ${String(item.data.roll ?? '')}${item.data.improved && typeof item.data.luck_delta === 'number' && item.data.luck_delta > 0 ? ` · +${item.data.luck_delta} → ${String(item.data.luck ?? '')}` : ' · 没有回复'}`
             : `${String(item.data.kind ?? '检定')} ${String(item.data.roll ?? '')}${typeof item.data.check_index === 'number' ? ` · 第 ${item.data.check_index} 组` : ''}${typeof item.data.target_id === 'string' && item.data.target_id ? ` · ${item.data.target_id}` : ''}${typeof item.data.shot_index === 'number' ? ` · 第 ${item.data.shot_index + 1} 发` : ''}${typeof level === 'string' ? ` · ${level}` : ' · 等级尚未结算'}${typeof item.data.hits === 'number' ? ` · 命中 ${item.data.hits}` : ''}`}
         </p>
         {diceNote(item.data) ? <p>{diceNote(item.data)}</p> : null}
@@ -1145,11 +2008,21 @@ function LogCard({
           )
         })}
         {typeof item.data.san === 'number' ? <p>理智 {item.data.san}</p> : null}
+        {typeof item.data.san_max === 'number' ? <p>最大理智 {item.data.san_max}</p> : null}
+        {typeof item.data.mythos === 'number' ? <p>克苏鲁神话 {item.data.mythos}</p> : null}
+        {Array.isArray(item.data.spells) ? <p>已学法术 {item.data.spells.length ? item.data.spells.map((name) => String(name)).join('、') : '还没有'}</p> : null}
+        {typeof item.data.weeks === 'number' ? <p>这一段 {item.data.weeks} 周</p> : null}
+        {typeof item.data.luck === 'number' ? <p>幸运 {item.data.luck}{typeof item.data.luck_delta === 'number' && item.data.luck_delta > 0 ? ` · +${item.data.luck_delta}` : ''}</p> : null}
+        {habitLines(item.data).map((line) => <p key={line}>{line}</p>)}
+        {trainingLine(item.data) ? <p>{trainingLine(item.data)}</p> : null}
+        {economyLine(item.data) ? <p>{economyLine(item.data)}</p> : null}
         {typeof item.data.skill_mark === 'string' ? <p>成长标记 {item.data.skill_mark}</p> : null}
         {developmentLines(item.data).map((line) => <p key={line}>{line}</p>)}
         {typeof item.data.san_delta === 'number' && item.data.san_delta > 0 ? <p>理智 +{item.data.san_delta}</p> : null}
         {typeof item.data.loss === 'number' ? <p>本次损失 {item.data.loss}</p> : null}
         {typeof item.data.damage === 'number' ? <p>伤害 {item.data.damage}</p> : null}
+        {typeof item.data.raw_damage === 'number' && typeof item.data.after_half === 'number' ? <p>掷出 {item.data.raw_damage} · 减半后 {item.data.after_half}</p> : null}
+        {typeof item.data.note === 'string' && item.data.note ? <p>{item.data.note}</p> : null}
         {typeof item.data.magazine_left === 'number' ? <p>弹匣剩余 {item.data.magazine_left}{typeof item.data.ammo_spent === 'number' ? ` · 本轮耗弹 ${item.data.ammo_spent}` : ''}</p> : null}
         {typeof item.data.wasted_ammo === 'number' ? <p>换目标浪费 {item.data.wasted_ammo}</p> : null}
         {item.data.key_connection_lost ? <p>关键连接断了。</p> : null}
@@ -1161,7 +2034,7 @@ function LogCard({
             失去 {String(item.data.attacks_lost ?? 1)} 次攻击机会。
           </p>
         ) : null}
-        {item.data.malfunctioned ? <p>故障停火{item.data.fault_kind ? ` · ${String(item.data.fault_kind)}` : ''}{typeof item.data.jam_rounds === 'number' && item.data.jam_rounds > 0 ? ` · 卡壳 ${item.data.jam_rounds} 轮` : ''}</p> : null}
+        {item.data.malfunctioned ? <p>故障停火{item.data.fault_kind ? ` · ${item.data.fault_kind === 'jam' || item.data.fault_kind === '卡壳' ? '卡壳' : item.data.fault_kind === 'dud' || item.data.fault_kind === '哑弹' ? '哑弹' : String(item.data.fault_kind)}` : ''}{typeof item.data.jam_rounds === 'number' && item.data.jam_rounds > 0 ? ` · 卡壳 ${item.data.jam_rounds} 轮` : ''}</p> : null}
         {item.data.truncated && typeof item.data.reason === 'string' ? <p>{item.data.reason}</p> : null}
         <ManeuverNote data={item.data.maneuver} />
         {symptomNote(item.data) ? <p>{symptomNote(item.data)}</p> : null}
@@ -1182,6 +2055,8 @@ function LogCard({
             ? '精神分析'
             : item.data.kind === '幕间成长'
               ? `幕间成长${growthNames(item.data)}`
+              : item.data.kind === '训练'
+                ? `训练${typeof item.data.skill === 'string' ? ` ${item.data.skill}` : ''}`
               : String(item.data.kind ?? '检定')}
         {typeof item.data.shot_index === 'number' ? ` · 第 ${item.data.shot_index + 1} 发` : ''}
         {typeof item.data.check_index === 'number' ? ` · 第 ${item.data.check_index} 组` : ''}
@@ -1220,6 +2095,9 @@ function PersonFields({
         <Field label="伤害骰">
           <Input value={person.damage} onChange={(event) => set({ damage: event.target.value })} />
         </Field>
+        <Field label="护甲">
+          <NumberStepper label={`${title}护甲`} value={person.armor ?? 0} max={20} onChange={(armor) => set({ armor })} />
+        </Field>
         <Field label="生命">
           <NumberStepper label={`${title}生命`} value={person.hp} onChange={(hp) => set({ hp })} />
         </Field>
@@ -1251,6 +2129,15 @@ function PersonFields({
           <NumberStepper label={`${title}医学`} value={person.medicine} onChange={(medicine) => set({ medicine })} />
         </Field>
       </div>
+      {person.db && person.db.dice > 0 ? (
+        <p className="text-sm text-muted-foreground">
+          伤害加值 {person.db.dice}D{person.db.sides}
+          {person.attacks_per_round && person.attacks_per_round > 1 ? ` · 每轮 ${person.attacks_per_round} 次攻击` : ''}
+        </p>
+      ) : null}
+      <CheckRow checked={person.impaling === true} onChange={(impaling) => set({ impaling })}>
+        贯穿武器
+      </CheckRow>
       {allowAuto ? (
         <CheckRow checked={person.auto} onChange={(auto) => set({ auto })}>
           对方由引擎代掷
@@ -1380,6 +2267,13 @@ function rememberStatus(
     const saved = { ...(next[id] ?? {}) }
     for (const key of Object.keys(FLAG_LABEL)) {
       if (row[key] === true) saved[key] = true
+      if ((key === 'bite_held' || key === 'bite_holding') && row[key] !== true) delete saved[key]
+    }
+    if (maneuver.bite_cleared === true) {
+      delete saved.bite_held
+      delete saved.bite_holding
+      delete saved.bite_holder_id
+      delete saved.bite_kind
     }
     if (typeof row.disadvantage_mode === 'string') saved.disadvantage_mode = row.disadvantage_mode
     const characteristic = maneuver.characteristic
@@ -1559,8 +2453,33 @@ function BarrageTargets({
   )
 }
 
-function combatant(person: Person, bonus: typeof ZERO_DB = ZERO_DB): Record<string, unknown> {
+function personFromFoe(foe: SpawnedFoe, fallback: Person): Person {
   return {
+    ...fallback,
+    id: foe.name || foe.id || fallback.id,
+    template: foe.template || foe.id,
+    hp: foe.hp,
+    max_hp: foe.max_hp,
+    dex: foe.dex,
+    con: foe.con,
+    str: foe.str,
+    pow: foe.pow,
+    fight: foe.fight,
+    dodge: foe.dodge,
+    shoot: foe.shoot,
+    damage: foe.damage,
+    build: foe.build,
+    armor: foe.armor,
+    impaling: foe.impaling === true,
+    auto: true,
+    attacks_per_round: foe.attacks_per_round,
+    db: foe.db,
+    firearm_damage_half: foe.firearm_damage_half === true,
+  }
+}
+
+function combatant(person: Person, bonus: typeof ZERO_DB = ZERO_DB): Record<string, unknown> {
+  const body: Record<string, unknown> = {
     id: person.id,
     hp: person.hp,
     max_hp: person.max_hp,
@@ -1576,8 +2495,17 @@ function combatant(person: Person, bonus: typeof ZERO_DB = ZERO_DB): Record<stri
     medicine: person.medicine,
     damage: person.damage,
     build: person.build,
-    db: bonus,
-    armor: 0,
+    db: person.db ?? bonus,
+    impaling: person.impaling === true,
+    armor: typeof person.armor === 'number' ? person.armor : 0,
     auto: person.auto,
+    attacks_per_round: person.attacks_per_round ?? 1,
   }
+  if (typeof person.malfunction === 'number') body.malfunction = person.malfunction
+  if (person.firearm_damage_half) body.firearm_damage_half = true
+  if (person.bite_held) body.bite_held = true
+  if (person.bite_holding) body.bite_holding = true
+  if (person.bite_holder_id) body.bite_holder_id = person.bite_holder_id
+  if (person.bite_kind) body.bite_kind = person.bite_kind
+  return body
 }

@@ -18,6 +18,7 @@ ActKind = Literal[
     "melee",
     "maneuver",
     "shot",
+    "reload",
     "semiauto",
     "autofire",
     "seek_cover",
@@ -31,8 +32,18 @@ ActKind = Literal[
     "development",
     "self_help",
     "psycho_cure",
+    "luck_recover",
+    "habit_fear",
+    "training",
+    "economy",
+    "background",
+    "tome_skim",
+    "tome_study",
+    "learn_spell",
     "phobia",
     "mania",
+    "encounter_start",
+    "encounter_next",
 ]
 
 
@@ -124,6 +135,47 @@ class ActIn(BaseModel):
     bullets_per_target: int | None = None
     malfunction: int | None = None
     fault_kind: str | None = None
+    weapon_id: str | None = None
+    capacity: int | None = None
+    load: str = "full"
+    luck: int | None = None
+    skill_value: int | None = None
+    months: int = 4
+    habit_fear: list[dict] = Field(default_factory=list)
+    creature: str = ""
+    habit_cap: int | None = None
+    credit: int | None = None
+    outcome: str = "unchanged"
+    era: str = "1920s"
+    cash: float | None = None
+    assets: float | None = None
+    social_security: bool = False
+    target_band: str = ""
+    op: str = ""
+    entry_id: str = ""
+    category: str = ""
+    key_connection_entry_id: str = ""
+    tome_id: str = ""
+    title: str = ""
+    language: str = ""
+    san_loss: str = ""
+    cmi: int | None = None
+    cmf: int | None = None
+    mythos_rating: int | None = None
+    study_weeks: int | None = None
+    spell_hints: list[str] = Field(default_factory=list)
+    tomes: list[dict] = Field(default_factory=list)
+    tome_study_active: str | None = None
+    spells: list[str] = Field(default_factory=list)
+    believer: bool = True
+    read_difficulty: str = "hard"
+    skip_read_check: bool = False
+    language_value: int | None = None
+    abandon: bool = False
+    spell_name: str = ""
+    weeks: int | None = None
+    study_pass: int | None = None
+    extra_skill_marks: list[str] = Field(default_factory=list)
 
 
 @router.post("/game/act")
@@ -228,6 +280,53 @@ def act(body: ActIn, authorization: str | None = Header(default=None)) -> Stream
             mythos = _mythos_total(investigator)
             if mythos is not None:
                 payload["mythos"] = mythos
+        if payload.get("kind") == "luck_recover":
+            luck = _sheet_luck(investigator)
+            if luck is None:
+                raise HTTPException(status_code=400, detail="会话里没有幸运")
+            payload["luck"] = luck
+        if payload.get("kind") == "training":
+            total = _skill_total(investigator, payload.get("skill_label") or "")
+            if total is None:
+                raise HTTPException(status_code=400, detail="会话里没有这项技能")
+            payload["skill_value"] = total
+        if payload.get("kind") in {"habit_fear", "sanity"}:
+            payload["habit_fear"] = list(investigator.get("habit_fear") or [])
+        if payload.get("kind") in {"tome_skim", "tome_study", "learn_spell"}:
+            payload["tomes"] = list(investigator.get("tomes") or [])
+            active = investigator.get("tome_study_active")
+            payload["tome_study_active"] = active.strip() if isinstance(active, str) and active.strip() else None
+            payload["spells"] = list(investigator.get("spells") or [])
+            payload["skill_marks"] = list(investigator.get("skill_marks") or [])
+            payload["mythos"] = _mythos_total(investigator) or 0
+            stored_san = investigator.get("san")
+            payload["san"] = stored_san if isinstance(stored_san, int) and not isinstance(stored_san, bool) else 0
+            stored_max = investigator.get("san_max")
+            payload["san_max"] = stored_max if isinstance(stored_max, int) and not isinstance(stored_max, bool) else 99
+            stats = investigator.get("stats") if isinstance(investigator.get("stats"), dict) else {}
+            intel = stats.get("INT")
+            if isinstance(intel, int) and not isinstance(intel, bool) and intel >= 0:
+                payload["intelligence"] = intel
+            language = payload.get("language") if isinstance(payload.get("language"), str) else ""
+            if not language.strip():
+                language = _tome_language(payload.get("tome_id"))
+            spoken = _skill_total(investigator, language)
+            if spoken is not None:
+                payload["language_value"] = spoken
+            payload["study_pass"] = None
+        if payload.get("kind") == "background":
+            payload["entries"] = list(investigator.get("background_entries") or [])
+            stored_key = investigator.get("key_connection")
+            payload["key_connection"] = stored_key.strip() if isinstance(stored_key, str) and stored_key.strip() else ""
+            stored_entry = investigator.get("key_connection_entry_id")
+            payload["key_connection_entry_id"] = stored_entry.strip() if isinstance(stored_entry, str) and stored_entry.strip() else ""
+        if payload.get("kind") == "economy":
+            credit = _skill_total(investigator, "信用评级")
+            if credit is None:
+                raise HTTPException(status_code=400, detail="会话里没有信用评级")
+            payload["credit"] = credit
+            payload["cash"] = investigator["cash"] if "cash" in investigator else None
+            payload["assets"] = investigator["assets"] if "assets" in investigator else None
         if payload.get("kind") == "development":
             payload["entries"] = _sheet_marks(investigator)
             stored_san = investigator.get("san")
@@ -238,6 +337,9 @@ def act(body: ActIn, authorization: str | None = Header(default=None)) -> Stream
             payload["magazine"] = stored
         else:
             payload["magazine"] = None
+        if payload.get("kind") in {"encounter_start", "encounter_next"}:
+            payload["encounter"] = document.get("encounter") if isinstance(document.get("encounter"), dict) else {}
+            payload["combatants"] = _build_encounter_combatants(document)
     try:
         result = run_turn(payload)
     except ValueError as exc:
@@ -247,6 +349,36 @@ def act(body: ActIn, authorization: str | None = Header(default=None)) -> Stream
     if session_id:
         apply_engine_events(session_id, result["events"])
     return StreamingResponse(_sse(result["events"]), media_type="text/event-stream")
+
+
+def _sheet_luck(investigator: dict) -> int | None:
+    stats = investigator.get("stats") if isinstance(investigator.get("stats"), dict) else {}
+    luck = stats.get("LUCK")
+    if isinstance(luck, int) and not isinstance(luck, bool) and 0 <= luck <= 99:
+        return luck
+    return None
+
+
+def _skill_total(investigator: dict, label: str) -> int | None:
+    name = label.strip() if isinstance(label, str) else ""
+    if not name:
+        return None
+    for skill in investigator.get("skills") or []:
+        if not isinstance(skill, dict):
+            continue
+        raw = skill.get("label") if isinstance(skill.get("label"), str) else skill.get("name")
+        if raw != name:
+            continue
+        total = skill.get("total")
+        if isinstance(total, int) and not isinstance(total, bool) and total >= 0:
+            return total
+    return None
+
+
+def _tome_language(tome_id: object) -> str:
+    if tome_id in {"ibon_en_incomplete", "azathoth_and_others"}:
+        return "英语"
+    return ""
 
 
 def _mythos_total(investigator: dict) -> int | None:
@@ -282,6 +414,66 @@ def _sheet_marks(investigator: dict) -> list[dict]:
         value = total if isinstance(total, int) and not isinstance(total, bool) and total >= 0 else 0
         entries.append({"label": label, "value": value, "marked": True})
     return entries
+
+
+def _build_encounter_combatants(document: dict) -> list[dict]:
+    """用会话调查员与 encounter.foes 拼出排序所需快照。"""
+    investigator = document.get("investigator") if isinstance(document.get("investigator"), dict) else {}
+    stats = investigator.get("stats") if isinstance(investigator.get("stats"), dict) else {}
+    dex = stats.get("DEX")
+    dex = dex if isinstance(dex, int) and not isinstance(dex, bool) else 0
+    fight = _skill_total(investigator, "格斗") or 0
+    inv_id = str(investigator.get("id") or investigator.get("name") or "调查员").strip() or "调查员"
+    inv_hp = investigator.get("hp")
+    inv_hp = inv_hp if isinstance(inv_hp, int) and not isinstance(inv_hp, bool) else 0
+    inv_max_hp = investigator.get("max_hp")
+    inv_max_hp = inv_max_hp if isinstance(inv_max_hp, int) and not isinstance(inv_max_hp, bool) else inv_hp
+    combatants: list[dict] = [
+        {
+            "id": inv_id,
+            "dex": dex,
+            "fight": fight,
+            "hp": inv_hp,
+            "max_hp": inv_max_hp,
+            "firearm_ready": False,
+            "dead": inv_hp <= 0,
+        }
+    ]
+    encounter = document.get("encounter") if isinstance(document.get("encounter"), dict) else {}
+    for foe in encounter.get("foes") or []:
+        if not isinstance(foe, dict):
+            continue
+        foe_id = str(foe.get("id") or foe.get("template") or "敌人").strip() or "敌人"
+        foe_dex = foe.get("dex")
+        foe_dex = foe_dex if isinstance(foe_dex, int) and not isinstance(foe_dex, bool) else 0
+        foe_fight = foe.get("fight")
+        foe_fight = foe_fight if isinstance(foe_fight, int) and not isinstance(foe_fight, bool) else 0
+        foe_hp = foe.get("hp")
+        foe_hp = foe_hp if isinstance(foe_hp, int) and not isinstance(foe_hp, bool) else 0
+        foe_max_hp = foe.get("max_hp")
+        foe_max_hp = foe_max_hp if isinstance(foe_max_hp, int) and not isinstance(foe_max_hp, bool) else foe_hp
+        combatants.append(
+            {
+                "id": foe_id,
+                "dex": foe_dex,
+                "fight": foe_fight,
+                "hp": foe_hp,
+                "max_hp": foe_max_hp,
+                "firearm_ready": False,
+                "dead": foe_hp <= 0,
+            }
+        )
+    stored = encounter.get("combatants") if isinstance(encounter.get("combatants"), list) else []
+    smap = {row.get("id"): row for row in stored if isinstance(row, dict)}
+    for row in combatants:
+        incoming = smap.get(row["id"])
+        if not isinstance(incoming, dict):
+            continue
+        if "hp" in incoming:
+            row["hp"] = incoming["hp"]
+        if "dead" in incoming:
+            row["dead"] = incoming["dead"]
+    return combatants
 
 
 def _use_opening(result: dict, text: str) -> None:

@@ -143,6 +143,10 @@ def resolve_maneuver(
     defender_pow_roll: int | None = None,
 ) -> dict:
     """近战战技。成功默认只标记效果。坠落和吸取只在调用方传入对应参数时结算。"""
+    effect = _canon_effect(effect)
+    defender_effect = _canon_effect(defender_effect) if defender_effect else defender_effect
+    if effect == "挣脱咬住":
+        return resolve_escape_bite(attacker, defender, attacker_roll, defender_roll, rng, queue)
     if response not in ("反击", "闪避", "战技", "无"):
         raise ValueError("应对须为反击、闪避、战技或无")
     options = {
@@ -262,6 +266,8 @@ def resolve_shot(
     penalty_dice: int = 0,
     accumulated_penalty: int = 0,
     half_hidden: bool = False,
+    malfunction: int | None = None,
+    fault_kind: str | None = None,
 ) -> dict:
     """射击不是对抗。失败不造成伤害。枪械不加伤害加值。超射程只有大成功贯穿。
 
@@ -279,6 +285,9 @@ def resolve_shot(
     if roll is None:
         roll = draw(100, rng, pool) if capped["net"] == 0 else roll_bonus_penalty(capped["bonus_dice"], capped["penalty_dice"], rng)["roll"]
     check = skill_check(attacker["shoot"], roll, capped["difficulty"])
+    fault = _shot_fault(roll, malfunction, fault_kind, attacker, target, check, rng, pool)
+    if fault is not None:
+        return _with_shot_dice(fault, capped, half_hidden)
     if not check["success"]:
         missed = _attack_result(attacker, target, False, 0, False, check["level"], None, None)
         return _with_shot_dice(missed, capped, half_hidden)
@@ -293,7 +302,7 @@ def resolve_shot(
         rng=rng,
         queue=pool,
     )
-    target = apply_damage(target, raw, rng, pool)
+    target = apply_damage(target, raw, rng, pool, firearm=True)
     hit = _attack_result(
         attacker,
         target,
@@ -304,6 +313,10 @@ def resolve_shot(
         None,
         "attacker",
     )
+    hit["raw_damage"] = target.get("raw_damage", raw)
+    if target.get("firearm_half_applied"):
+        hit["after_half"] = target.get("after_half")
+        hit["note"] = "枪械伤害先减半再减护甲"
     return _with_shot_dice(hit, capped, half_hidden)
 
 
@@ -563,7 +576,7 @@ def resolve_barrage_group(
     dealt: list[int] = []
     for index in range(hits):
         raw = _bullet_damage(attacker["damage"], index < impales, rng, pool)
-        person = apply_damage(person, raw, rng, pool)
+        person = apply_damage(person, raw, rng, pool, firearm=True)
         dealt.append(person["last_damage"])
     body = _group_shell(
         person,
@@ -692,6 +705,31 @@ def _plan_body(mode: str, capacity: int, groups: list[dict], wasted: int, bullet
         "magazine_left": remaining,
         "truncated": truncated,
     }
+
+
+def _shot_fault(roll, malfunction, fault_kind, attacker, target, check, rng, pool):
+    """单发故障用这一发的攻击骰。达到故障值就停火，不再结算伤害。"""
+    threshold = _malfunction_threshold(malfunction)
+    if threshold is None or roll < threshold:
+        return None
+    kind = _fault_kind(fault_kind)
+    jammed = _attack_result(attacker, target, False, 0, False, check["level"], None, None)
+    jammed["roll"] = roll
+    jammed["level"] = check["level"]
+    jammed["success"] = False
+    jammed["malfunctioned"] = True
+    jammed["fault_kind"] = kind
+    jammed["fired"] = True
+    if kind == "jam":
+        rounds = draw(6, rng, pool)
+        jammed["jam_rounds"] = rounds
+        jammed["needs_repair"] = True
+        jammed["note"] = f"卡壳。需要 {rounds} 个战斗轮，并做一次成功的机械维修或射击检定才能再开火。本包不逐轮重试。"
+    else:
+        jammed["jam_rounds"] = 0
+        jammed["needs_repair"] = False
+        jammed["note"] = "哑弹。这一发没有打出去。"
+    return jammed
 
 
 def _malfunction_threshold(value: int | None) -> int | None:
@@ -974,13 +1012,25 @@ def apply_damage(
     amount: int,
     rng: random.Random | None = None,
     queue: list[int] | None = None,
+    *,
+    firearm: bool = False,
 ) -> dict:
-    """先减护甲，再记生命。不记负数。重伤线是最大生命值的一半，奇数向上。"""
+    """先减护甲，再记生命。不记负数。重伤线是最大生命值的一半，奇数向上。
+
+    目标带 firearm_damage_half 且来源是火器或抛射时，先把掷出的伤害向下取整减半，再减整数护甲。
+    """
     person = _clone(target)
     person["last_damage"] = 0
+    person["raw_damage"] = amount
+    person["firearm_half_applied"] = False
     if person.get("dead"):
         return person
-    dealt = max(0, amount - int(person.get("armor", 0)))
+    incoming = amount
+    if firearm and person.get("firearm_damage_half"):
+        incoming = amount // 2
+        person["after_half"] = incoming
+        person["firearm_half_applied"] = True
+    dealt = max(0, incoming - int(person.get("armor", 0)))
     person["last_damage"] = dealt
     if dealt == 0:
         return person
@@ -1161,13 +1211,22 @@ def _maneuver_body(
     options = options or {}
     pool = pool if pool is not None else []
     if winner == "attacker":
+        options["bite_holder_id"] = attacker.get("id")
         applied, chosen, reason, extra = _apply_effect(defender, effect, reason, options, rng, pool)
         actor = "attacker" if applied else None
+        if extra.get("bite_held"):
+            _mark_bite_holder(attacker, defender, extra)
     elif winner == "defender" and response == "战技":
+        options["bite_holder_id"] = defender.get("id")
         applied, chosen, reason, extra = _apply_effect(attacker, defender_effect or "", reason, options, rng, pool)
         actor = "defender" if applied else None
+        if extra.get("bite_held"):
+            _mark_bite_holder(defender, attacker, extra)
     if extra.get("fall_damage"):
         damage = extra["fall_damage"]
+        hit = damage > 0
+    if "bite_tick" in extra:
+        damage = extra["bite_tick"]
         hit = damage > 0
     body = _attack_result(attacker, defender, hit, damage, maximized, attack_level, defense_level, winner)
     body["possible"] = budget["possible"]
@@ -1235,6 +1294,148 @@ def apply_drain(
     }
 
 
+def _canon_effect(name: str | None) -> str:
+    if name in {"bite_hold", "咬住"}:
+        return "咬住"
+    if name in {"escape_bite", "挣脱咬住"}:
+        return "挣脱咬住"
+    if name in {"blood_drain_hold", "紧咬吸血"}:
+        return "紧咬吸血"
+    return name or ""
+
+
+def resolve_escape_bite(
+    attacker: dict,
+    defender: dict,
+    attacker_roll: int | None,
+    defender_roll: int | None,
+    rng: random.Random | None,
+    queue: list[int] | None,
+) -> dict:
+    """对抗 STR 挣脱咬住或紧咬。成功清标记；失败再受一轮持续效果。"""
+    attacker = _clone(attacker)
+    defender = _clone(defender)
+    victim, holder = _bite_pair(attacker, defender)
+    if victim is None or holder is None:
+        raise ValueError("没有被咬住")
+    if isinstance(attacker.get("str"), bool) or not isinstance(attacker.get("str"), int) or isinstance(defender.get("str"), bool) or not isinstance(defender.get("str"), int):
+        raise ValueError("挣脱咬住需要双方的力量")
+    pool = _pool(queue)
+    if not attacker.get("auto") and attacker_roll is None:
+        held = _hold("attacker", "挣脱", attacker["str"], attacker, defender)
+        held["pending"]["effect"] = "挣脱咬住"
+        return held
+    if attacker_roll is None:
+        attacker_roll = draw(100, rng, pool)
+    attack = skill_check(attacker["str"], attacker_roll)
+    if not defender.get("auto") and defender_roll is None:
+        held = _hold("defender", "挣脱", defender["str"], attacker, defender)
+        held["attacker_roll"] = attacker_roll
+        held["attacker_level"] = attack["level"]
+        held["pending"]["effect"] = "挣脱咬住"
+        return held
+    if defender_roll is None:
+        defender_roll = draw(100, rng, pool)
+    defense = skill_check(defender["str"], defender_roll)
+    winner = _opposed(attack["level"], defense["level"], "反击")
+    extra: dict = {"effect": "挣脱咬住", "bite_kind": victim.get("bite_kind") or "ghoul"}
+    damage = 0
+    if winner == "attacker":
+        _clear_bite(attacker)
+        _clear_bite(defender)
+        extra["applied"] = True
+        extra["bite_cleared"] = True
+        extra["reason"] = "挣脱了撕咬。"
+        applied = True
+    else:
+        extra["applied"] = False
+        extra["bite_cleared"] = False
+        extra["reason"] = "没有挣脱。"
+        applied = False
+        kind = victim.get("bite_kind") or "ghoul"
+        if kind == "byakhee":
+            info = apply_drain(victim, "STR", "3D10", rng, pool)
+            extra.update(info)
+            if victim.get("str") == 0:
+                victim["dead"] = True
+                victim["hp"] = 0
+            extra["reason"] = _join(extra["reason"], f"本回合吸血 {info['drained']} 点力量。")
+        else:
+            raw = roll_formula("1D4", rng, pool)
+            updated = apply_damage(victim, raw, rng, pool)
+            victim.clear()
+            victim.update(updated)
+            damage = victim.get("last_damage", 0)
+            extra["bite_tick"] = damage
+            extra["reason"] = _join(extra["reason"], f"本回合撕咬 {damage}。")
+    extra["unsupported"] = list(_UNSUPPORTED)
+    extra["build_gap"] = 0
+    extra["build_penalty"] = 0
+    extra["bonus_dice"] = 0
+    extra["penalty_dice"] = 0
+    extra["net"] = 0
+    extra["net_kind"] = "none"
+    extra["outnumbered_bonus"] = 0
+    extra["actor"] = "attacker" if applied else None
+    body = _attack_result(attacker, defender, damage > 0, damage, False, attack["level"], defense["level"], winner)
+    body["possible"] = True
+    body["maneuver_result"] = extra
+    return body
+
+
+def _bite_pair(left: dict, right: dict) -> tuple[dict | None, dict | None]:
+    if left.get("bite_held"):
+        return left, right
+    if right.get("bite_held"):
+        return right, left
+    if right.get("bite_holding"):
+        return left, right
+    if left.get("bite_holding"):
+        return right, left
+    return None, None
+
+
+def _clear_bite(person: dict) -> None:
+    for key in ("bite_held", "bite_holding", "bite_holder_id", "bite_target_id", "bite_kind", "bite_damage"):
+        person.pop(key, None)
+
+
+def _mark_bite_holder(holder: dict, victim: dict, extra: dict) -> None:
+    holder["bite_holding"] = True
+    holder["bite_target_id"] = victim.get("id")
+    holder["bite_kind"] = extra.get("bite_kind") or "ghoul"
+    holder["bite_damage"] = extra.get("bite_damage")
+
+
+def _apply_bite_hold(target: dict, reason: str, options: dict, rng, pool: list[int], *, kind: str) -> tuple[bool, str, str, dict]:
+    holder = options.get("bite_holder_id") or ""
+    target["bite_held"] = True
+    target["bite_holder_id"] = holder
+    target["bite_kind"] = kind
+    extra = {"bite_held": True, "bite_holder_id": holder, "bite_kind": kind}
+    if kind == "byakhee":
+        target["bite_damage"] = "3D10"
+        extra["bite_damage"] = "3D10"
+        info = apply_drain(target, "STR", "3D10", rng, pool)
+        extra.update(info)
+        if target.get("str") == 0:
+            target["dead"] = True
+            target["hp"] = 0
+        note = f"紧咬吸血，本回合吸取 {info['drained']} 点力量。每日回血未做。"
+        extra["kp_note"] = note
+        return True, "紧咬吸血", _join(reason, note), extra
+    target["bite_damage"] = "1D4"
+    extra["bite_damage"] = "1D4"
+    raw = roll_formula("1D4", rng, pool)
+    updated = apply_damage(target, raw, rng, pool)
+    target.clear()
+    target.update(updated)
+    extra["bite_tick"] = target.get("last_damage", 0)
+    note = f"咬住后本回合撕咬 {extra['bite_tick']}。守秘人应停用该食尸鬼本轮剩余爪击。"
+    extra["kp_note"] = note
+    return True, "咬住", _join(reason, note), extra
+
+
 def _apply_effect(target: dict, effect: str, reason: str, options: dict, rng, pool: list[int]) -> tuple[bool, str, str, dict]:
     # 「持续伤害」是旧名。映射成持续劣势，避免被当成每轮扣血。
     alias = effect == "持续伤害"
@@ -1257,6 +1458,10 @@ def _apply_effect(target: dict, effect: str, reason: str, options: dict, rng, po
         target["knocked_off"] = True
         target["moved"] = True
         return True, name, reason, _maybe_fall(target, options, rng, pool)
+    if name == "咬住":
+        return _apply_bite_hold(target, reason, options, rng, pool, kind="ghoul")
+    if name == "紧咬吸血":
+        return _apply_bite_hold(target, reason, options, rng, pool, kind="byakhee")
     if name == "吸取属性":
         if options.get("opposed_pow") and not options.get("pow_won"):
             return False, name, _join(reason, "POW 对抗未取胜，未吸取属性"), {"drained": 0}

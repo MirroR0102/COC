@@ -5,10 +5,19 @@ from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel, Field
 
 from app.rules.combat import empty_magazine, note_spent_round, resolve_autofire, resolve_first_aid, resolve_maneuver, resolve_melee, resolve_seek_cover, resolve_semiauto, resolve_shot, turn_order
+from app.rules.encounter import advance_encounter, start_encounter
 from app.rules.creation import derive, roll_characteristics
 from app.rules.development import add_mark, eligible_for_mark, resolve_development_phase
+from app.rules.background import apply_background_edit
+from app.rules.economy import derive_economy, resolve_economy_review
+from app.rules.habit_fear import apply_habit_cap, tick_habit_fear
+from app.rules.luck_recover import resolve_luck_recover
+from app.rules.mythos_tomes import resolve_learn_spell, resolve_tome_reference, resolve_tome_skim, resolve_tome_study
+from app.rules.training import resolve_training
 from app.rules.dice import roll_bonus_penalty, roll_d100, select_bonus_penalty, skill_check
+from app.rules.foes import get_foe, list_foes, spawn_foe
 from app.rules.occupations import allocate_skills, list_occupations
+from app.rules.weapons import get_weapon, list_weapons, reload_magazine
 from app.rules.insanity_treatment import resolve_indefinite_treatment_month
 from app.rules.self_help import resolve_self_help
 from app.rules.sanity import resolve_insanity_insight, resolve_mania_roll, resolve_phobia_roll, resolve_sanity
@@ -117,6 +126,8 @@ class ShotIn(SymptomIn):
     accumulated_penalty: int = Field(default=0, ge=0)
     half_hidden: bool = False
     magazine: int | None = Field(default=None, ge=0)
+    malfunction: int | None = Field(default=None, ge=0, le=100)
+    fault_kind: str | None = None
     seed: int | None = None
     queue: list[int] = Field(default_factory=list)
 
@@ -170,6 +181,21 @@ class AidIn(BaseModel):
 
 class OrderIn(BaseModel):
     combatants: list[dict]
+
+
+class EncounterStartIn(BaseModel):
+    combatants: list[dict]
+    notes: str = ""
+    foes: list[dict] | None = None
+
+
+class EncounterNextIn(BaseModel):
+    encounter: dict
+    combatants: list[dict] | None = None
+
+
+class FoeSpawnIn(BaseModel):
+    id: str
 
 
 class SanityIn(BaseModel):
@@ -242,6 +268,78 @@ class DevelopmentIn(BaseModel):
     seed: int | None = None
     san: int = 0
     san_max: int = 99
+
+
+class TomeIn(BaseModel):
+    tome: dict | None = None
+    tome_id: str | None = None
+    tomes: list[dict] = Field(default_factory=list)
+    tome_study_active: str | None = None
+    mythos: int = 0
+    san: int = 0
+    san_max: int | None = None
+    language_value: int | None = None
+    roll: int | None = None
+    read_difficulty: str = "hard"
+    skip_read_check: bool = False
+    believer: bool = True
+    abandon: bool = False
+    study_pass: int | None = None
+    extra_skill_marks: list[str] = Field(default_factory=list)
+    skill_marks: list[str] = Field(default_factory=list)
+    spell_name: str = ""
+    spells: list[str] = Field(default_factory=list)
+    intelligence: int | None = None
+    weeks: int | None = None
+    allow_any_spell: bool = False
+    queue: list[int] = Field(default_factory=list)
+    seed: int | None = None
+
+
+class BackgroundIn(BaseModel):
+    entries: list[dict] = Field(default_factory=list)
+    key_connection: str | None = None
+    key_connection_entry_id: str | None = None
+    op: str
+    entry_id: str | None = None
+    category: str | None = None
+    text: str = ""
+    actor: str = "player"
+
+
+class EconomyIn(BaseModel):
+    credit: int
+    cash: float | None = None
+    assets: float | None = None
+    outcome: str = "unchanged"
+    era: str = "1920s"
+    social_security: bool = False
+    target_band: str | None = None
+    queue: list[int] = Field(default_factory=list)
+    seed: int | None = None
+
+
+class LuckRecoverIn(BaseModel):
+    luck: int
+    roll: int | None = None
+    queue: list[int] = Field(default_factory=list)
+    seed: int | None = None
+
+
+class HabitFearIn(BaseModel):
+    entries: list[dict] = Field(default_factory=list)
+    creature: str = ""
+    cap: int | None = None
+    loss: int = 0
+
+
+class TrainingIn(BaseModel):
+    skill_label: str
+    skill_value: int = 0
+    roll: int | None = None
+    queue: list[int] = Field(default_factory=list)
+    seed: int | None = None
+    months: int = 4
 
 
 class MarkIn(BaseModel):
@@ -344,9 +442,72 @@ def skills(body: SkillsIn) -> dict:
     )
 
 
+class ReloadIn(BaseModel):
+    magazine: int | None = None
+    capacity: int | None = None
+    weapon_id: str | None = None
+    load: str = "full"
+
+
+@router.get("/rules/weapons")
+def weapons(era: str | None = None) -> dict:
+    return {"weapons": list_weapons(era)}
+
+
+@router.post("/rules/weapons/reload")
+def weapon_reload(body: ReloadIn) -> dict:
+    """同一套装弹函数。这条不写会话。跑团页用 kind=reload。"""
+    return _call(
+        reload_magazine,
+        body.magazine,
+        weapon_id=body.weapon_id,
+        capacity=body.capacity,
+        load=body.load,
+    )
+
+
+@router.get("/rules/weapons/{weapon_id}")
+def weapon(weapon_id: str) -> dict:
+    try:
+        return get_weapon(weapon_id)
+    except ValueError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+
+@router.get("/rules/foes")
+def foes() -> dict:
+    return {"foes": list_foes()}
+
+
+@router.get("/rules/foes/{foe_id}")
+def foe(foe_id: str) -> dict:
+    try:
+        return get_foe(foe_id)
+    except ValueError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+
+@router.post("/rules/foes/spawn")
+def foe_spawn(body: FoeSpawnIn) -> dict:
+    try:
+        return spawn_foe(body.id)
+    except ValueError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+
 @router.post("/rules/combat/order")
 def combat_order(body: OrderIn) -> dict:
     return {"order": turn_order(body.combatants)}
+
+
+@router.post("/rules/combat/encounter/start")
+def encounter_start(body: EncounterStartIn) -> dict:
+    return start_encounter(body.combatants, notes=body.notes, foes=body.foes)
+
+
+@router.post("/rules/combat/encounter/next")
+def encounter_next(body: EncounterNextIn) -> dict:
+    return advance_encounter(body.encounter, body.combatants)
 
 
 @router.post("/rules/combat/melee")
@@ -417,6 +578,8 @@ def combat_shot(body: ShotIn) -> dict:
         penalty,
         body.accumulated_penalty,
         body.half_hidden,
+        body.malfunction,
+        body.fault_kind,
     )
     return _annotate(note_spent_round(result, body.magazine, 1), info)
 
@@ -550,6 +713,149 @@ def self_help(body: SelfHelpIn) -> dict:
         promote_to_key_connection=body.promote_to_key_connection,
         forbidden=body.forbidden,
         auto=body.auto,
+    )
+
+
+@router.post("/rules/tomes/skim")
+def tome_skim(body: TomeIn) -> dict:
+    return _call(
+        resolve_tome_skim,
+        tome=body.tome,
+        tome_id=body.tome_id,
+        tomes=body.tomes,
+        tome_study_active=body.tome_study_active,
+        mythos=body.mythos,
+        san=body.san,
+        san_max=body.san_max,
+        language_value=body.language_value,
+        roll=body.roll,
+        read_difficulty=body.read_difficulty,
+        skip_read_check=body.skip_read_check,
+        believer=body.believer,
+        abandon=body.abandon,
+        rng=_rng(body.seed),
+        queue=list(body.queue),
+    )
+
+
+@router.post("/rules/tomes/study")
+def tome_study(body: TomeIn) -> dict:
+    return _call(
+        resolve_tome_study,
+        tome=body.tome,
+        tome_id=body.tome_id,
+        tomes=body.tomes,
+        tome_study_active=body.tome_study_active,
+        mythos=body.mythos,
+        san=body.san,
+        san_max=body.san_max,
+        believer=body.believer,
+        abandon=body.abandon,
+        study_pass=body.study_pass,
+        extra_skill_marks=body.extra_skill_marks,
+        skill_marks=body.skill_marks,
+        rng=_rng(body.seed),
+        queue=list(body.queue),
+    )
+
+
+@router.post("/rules/tomes/learn-spell")
+def tome_learn(body: TomeIn) -> dict:
+    return _call(
+        resolve_learn_spell,
+        tome=body.tome,
+        tome_id=body.tome_id,
+        tomes=body.tomes,
+        tome_study_active=body.tome_study_active,
+        spell_name=body.spell_name,
+        spells=body.spells,
+        intelligence=body.intelligence,
+        roll=body.roll,
+        weeks=body.weeks,
+        allow_any_spell=body.allow_any_spell,
+        san=body.san,
+        san_max=body.san_max,
+        mythos=body.mythos,
+        abandon=body.abandon,
+        rng=_rng(body.seed),
+        queue=list(body.queue),
+    )
+
+
+@router.post("/rules/tomes/reference")
+def tome_reference(body: TomeIn) -> dict:
+    return _call(
+        resolve_tome_reference,
+        tome=body.tome,
+        tome_id=body.tome_id,
+        tomes=body.tomes,
+        roll=body.roll,
+        rng=_rng(body.seed),
+        queue=list(body.queue),
+    )
+
+
+@router.post("/rules/background")
+def background_edit(body: BackgroundIn) -> dict:
+    return _call(
+        apply_background_edit,
+        entries=body.entries,
+        key_connection=body.key_connection,
+        key_connection_entry_id=body.key_connection_entry_id,
+        op=body.op,
+        entry_id=body.entry_id,
+        category=body.category,
+        text=body.text,
+        actor=body.actor,
+    )
+
+
+@router.post("/rules/economy/derive")
+def economy_derive(body: EconomyIn) -> dict:
+    return _call(derive_economy, body.credit, body.era)
+
+
+@router.post("/rules/economy/review")
+def economy_review(body: EconomyIn) -> dict:
+    return _call(
+        resolve_economy_review,
+        credit=body.credit,
+        cash=body.cash,
+        assets=body.assets,
+        outcome=body.outcome,
+        era=body.era,
+        social_security=body.social_security,
+        target_band=body.target_band or None,
+        rng=_rng(body.seed),
+        queue=list(body.queue),
+    )
+
+
+@router.post("/rules/luck-recover")
+def luck_recover(body: LuckRecoverIn) -> dict:
+    return _call(resolve_luck_recover, body.luck, body.roll, _rng(body.seed), list(body.queue))
+
+
+@router.post("/rules/habit-fear/tick")
+def habit_fear_tick(body: HabitFearIn) -> dict:
+    return _call(tick_habit_fear, body.entries)
+
+
+@router.post("/rules/habit-fear/record")
+def habit_fear_record(body: HabitFearIn) -> dict:
+    return _call(apply_habit_cap, body.entries, body.creature, body.loss, cap=body.cap)
+
+
+@router.post("/rules/training")
+def training(body: TrainingIn) -> dict:
+    return _call(
+        resolve_training,
+        body.skill_label,
+        body.skill_value,
+        body.roll,
+        _rng(body.seed),
+        list(body.queue),
+        months=body.months,
     )
 
 

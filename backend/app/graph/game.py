@@ -1,6 +1,6 @@
 """KP 主图。
 
-玩家的技能、攻击、闪避、射击、急救、医学、理智、智力和幕间成长检定，在出目到达之前只暂停。
+玩家的技能、攻击、闪避、射击、急救、医学、理智、智力、幕间成长、幸运回复和训练检定，在出目到达之前只暂停。
 暂停期间不调用叙事，也不检索条文。出目可以由玩家提交，也可以点一次由规则引擎掷 d100。
 敌人的攻击骰、伤害骰、理智损失骰仍由规则引擎掷。叙事只能在结算之后发生。
 检索只给叙事补一两句摘录，不改出目、伤害、理智或成功等级。
@@ -16,13 +16,21 @@ from langgraph.graph import END, START, StateGraph
 from app.config import get_settings
 from app.knowledge.search import search_knowledge
 from app.rules.combat import empty_magazine, maneuver_dice_budget, note_spent_round, plan_autofire_barrages, resolve_autofire, resolve_first_aid, resolve_maneuver, resolve_medicine, resolve_melee, resolve_seek_cover, resolve_semiauto, resolve_shot
+from app.rules.encounter import advance_encounter, start_encounter
+from app.rules.weapons import reload_magazine
 from app.rules.development import eligible_for_mark, marked_entries, resolve_development_phase
-from app.rules.dice import cap_penalty_escalate_difficulty, net_dice, roll_bonus_penalty, roll_d100, skill_check
+from app.rules.background import apply_background_edit
+from app.rules.economy import resolve_economy_review
+from app.rules.dice import cap_penalty_escalate_difficulty, fifth_value, net_dice, roll_bonus_penalty, roll_d100, skill_check
+from app.rules.habit_fear import apply_habit_cap, tick_habit_fear
 from app.rules.insanity_treatment import resolve_indefinite_recovery_check, resolve_indefinite_treatment_month, should_mark_underlying
+from app.rules.luck_recover import resolve_luck_recover
+from app.rules.mythos_tomes import resolve_learn_spell, resolve_tome_skim, resolve_tome_study
 from app.rules.psycho_cure import resolve_psycho_cure
 from app.rules.sanity import resolve_insanity_insight, resolve_mania_roll, resolve_phobia_roll, resolve_sanity
 from app.rules.self_help import resolve_self_help
 from app.rules.symptom_penalty import symptom_penalty_dice
+from app.rules.training import resolve_training
 
 Narrator = Callable[[dict, dict], str]
 
@@ -133,6 +141,18 @@ def stub_narrator(resolution: dict, action: dict) -> str:
         if isinstance(left, int) and not isinstance(left, bool):
             return f"你没有主动出手。临时疯狂发作还剩 {left} 轮。"
         return "你没有主动出手。"
+    if action.get("kind") == "encounter_start":
+        enc = resolution.get("encounter") if isinstance(resolution.get("encounter"), dict) else {}
+        order = enc.get("order") or []
+        active = order[enc.get("active_index", 0)] if order else None
+        return f"遭遇开始，第 {enc.get('round')} 轮，轮到 {active}。"
+    if action.get("kind") == "encounter_next":
+        enc = resolution.get("encounter") if isinstance(resolution.get("encounter"), dict) else {}
+        order = enc.get("order") or []
+        active = order[enc.get("active_index", 0)] if order else None
+        note = resolution.get("kp_note") or ""
+        text = f"第 {enc.get('round')} 轮，轮到 {active}。"
+        return f"{text}{note}" if note else text
     if action.get("kind") == "treatment":
         san = resolution.get("san")
         if resolution.get("skipped"):
@@ -149,6 +169,52 @@ def stub_narrator(resolution: dict, action: dict) -> str:
         return f"理智现在是 {san}。"
     if action.get("kind") == "development":
         return _development_text(resolution)
+    if action.get("kind") == "luck_recover":
+        luck = resolution.get("luck")
+        delta = resolution.get("luck_delta")
+        if isinstance(delta, int) and not isinstance(delta, bool) and delta > 0:
+            return f"幸运回复了 {delta} 点，现在是 {luck}。"
+        return f"幸运没有回复，仍是 {luck}。"
+    if action.get("kind") == "habit_fear":
+        return "习惯恐惧消退了一点。账本里每种存在的累计损失各减 1。"
+    if action.get("kind") == "economy":
+        return _economy_text(resolution)
+    if action.get("kind") == "background":
+        return _background_text(resolution)
+    if action.get("kind") in {"tome_skim", "tome_study", "learn_spell"}:
+        return _tome_text(resolution)
+    if action.get("kind") == "training":
+        label = resolution.get("label") or "技能"
+        if resolution.get("improved"):
+            return f"{label} 出目 {resolution.get('roll')}，训练成长 {resolution.get('gain')}，现在是 {resolution.get('total')}。没有因此回复理智。"
+        return f"{label} 出目 {resolution.get('roll')}，训练没有成长。"
+    if action.get("kind") == "maneuver":
+        maneuver = resolution.get("maneuver_result") if isinstance(resolution.get("maneuver_result"), dict) else {}
+        effect = maneuver.get("effect") or action.get("effect") or ""
+        note = maneuver.get("reason") or ""
+        if effect == "咬住" and maneuver.get("applied"):
+            return note or "咬住了，本回合受到持续撕咬。"
+        if effect == "紧咬吸血" and maneuver.get("applied"):
+            return note or "紧咬吸血已经附着。"
+        if effect == "挣脱咬住":
+            return note or ("挣脱了撕咬。" if maneuver.get("applied") else "没有挣脱。")
+    if action.get("kind") == "shot" and resolution.get("after_half") is not None:
+        raw = resolution.get("raw_damage")
+        half = resolution.get("after_half")
+        extra = f"掷出 {raw}，减半后 {half}。" if raw is not None else "枪械伤害先减半再减护甲。"
+        level = resolution.get("level") or resolution.get("attacker_level")
+        if level:
+            return f"骰子落定，这一下是{level}。{extra}"
+        return extra
+    if action.get("kind") == "reload":
+        left = resolution.get("magazine_left")
+        note = resolution.get("kp_note") or ""
+        return f"装弹花了一个动作。弹匣现在是 {left}。{note}"
+    if action.get("kind") == "shot" and resolution.get("malfunctioned"):
+        note = resolution.get("note") or "枪故障了，这一发没有打出去。"
+        left = resolution.get("magazine_left")
+        extra = f"弹匣还剩 {left}。" if isinstance(left, int) and not isinstance(left, bool) else ""
+        return f"{note}{extra}"
     level = resolution.get("level") or resolution.get("attacker_level")
     if level:
         return f"骰子落定，这一下是{level}。"
@@ -345,6 +411,9 @@ def _prepare(action: dict) -> dict:
         "bullets_per_target": action.get("bullets_per_target"),
         "malfunction": action.get("malfunction"),
         "fault_kind": action.get("fault_kind"),
+        "weapon_id": action.get("weapon_id") if isinstance(action.get("weapon_id"), str) and action.get("weapon_id").strip() else None,
+        "capacity": action.get("capacity") if isinstance(action.get("capacity"), int) and not isinstance(action.get("capacity"), bool) else None,
+        "load": action.get("load") if action.get("load") in {"full", "one"} else "full",
         "care": action.get("care") or "private",
         "asylum_threshold": action.get("asylum_threshold") if action.get("asylum_threshold") is not None else 50,
         "psychoanalysis": action.get("psychoanalysis"),
@@ -369,6 +438,47 @@ def _prepare(action: dict) -> dict:
         "forbidden": bool(action.get("forbidden")),
         "target_kind": action.get("target_kind") if action.get("target_kind") in {"phobia", "mania"} else "",
         "target_id": action.get("target_id").strip() if isinstance(action.get("target_id"), str) else "",
+        "luck": action.get("luck") if isinstance(action.get("luck"), int) and not isinstance(action.get("luck"), bool) else None,
+        "skill_value": action.get("skill_value") if isinstance(action.get("skill_value"), int) and not isinstance(action.get("skill_value"), bool) else None,
+        "months": action.get("months") if isinstance(action.get("months"), int) and not isinstance(action.get("months"), bool) else 4,
+        "habit_fear": [dict(item) for item in action.get("habit_fear") or [] if isinstance(item, dict)],
+        "creature": action.get("creature").strip() if isinstance(action.get("creature"), str) else "",
+        "habit_cap": action.get("habit_cap") if isinstance(action.get("habit_cap"), int) and not isinstance(action.get("habit_cap"), bool) else None,
+        "credit": action.get("credit") if isinstance(action.get("credit"), int) and not isinstance(action.get("credit"), bool) else None,
+        "outcome": action.get("outcome") if isinstance(action.get("outcome"), str) and action.get("outcome") else "unchanged",
+        "era": action.get("era") if isinstance(action.get("era"), str) and action.get("era") else "1920s",
+        "cash": _optional_money(action.get("cash")),
+        "assets": _optional_money(action.get("assets")),
+        "social_security": bool(action.get("social_security")),
+        "target_band": action.get("target_band").strip() if isinstance(action.get("target_band"), str) else "",
+        "op": action.get("op").strip() if isinstance(action.get("op"), str) else "",
+        "entry_id": action.get("entry_id").strip() if isinstance(action.get("entry_id"), str) else "",
+        "category": action.get("category").strip() if isinstance(action.get("category"), str) else "",
+        "key_connection_entry_id": action.get("key_connection_entry_id").strip() if isinstance(action.get("key_connection_entry_id"), str) else "",
+        "tome_id": action.get("tome_id").strip() if isinstance(action.get("tome_id"), str) else "",
+        "title": action.get("title").strip() if isinstance(action.get("title"), str) else "",
+        "language": action.get("language").strip() if isinstance(action.get("language"), str) else "",
+        "san_loss": action.get("san_loss").strip() if isinstance(action.get("san_loss"), str) else "",
+        "cmi": action.get("cmi") if isinstance(action.get("cmi"), int) and not isinstance(action.get("cmi"), bool) else None,
+        "cmf": action.get("cmf") if isinstance(action.get("cmf"), int) and not isinstance(action.get("cmf"), bool) else None,
+        "mythos_rating": action.get("mythos_rating") if isinstance(action.get("mythos_rating"), int) and not isinstance(action.get("mythos_rating"), bool) else None,
+        "study_weeks": action.get("study_weeks") if isinstance(action.get("study_weeks"), int) and not isinstance(action.get("study_weeks"), bool) else None,
+        "spell_hints": [item.strip() for item in action.get("spell_hints") or [] if isinstance(item, str) and item.strip()],
+        "tomes": [dict(item) for item in action.get("tomes") or [] if isinstance(item, dict)],
+        "tome_study_active": action.get("tome_study_active").strip() if isinstance(action.get("tome_study_active"), str) and action.get("tome_study_active").strip() else None,
+        "spells": [item.strip() for item in action.get("spells") or [] if isinstance(item, str) and item.strip()],
+        "skill_marks": [item.strip() for item in action.get("skill_marks") or [] if isinstance(item, str) and item.strip()],
+        "believer": action.get("believer") is not False,
+        "read_difficulty": action.get("read_difficulty") if isinstance(action.get("read_difficulty"), str) and action.get("read_difficulty") else "hard",
+        "skip_read_check": bool(action.get("skip_read_check")),
+        "language_value": action.get("language_value") if isinstance(action.get("language_value"), int) and not isinstance(action.get("language_value"), bool) else None,
+        "abandon": bool(action.get("abandon")),
+        "spell_name": action.get("spell_name").strip() if isinstance(action.get("spell_name"), str) else "",
+        "weeks": action.get("weeks") if isinstance(action.get("weeks"), int) and not isinstance(action.get("weeks"), bool) else None,
+        "study_pass": action.get("study_pass") if isinstance(action.get("study_pass"), int) and not isinstance(action.get("study_pass"), bool) else None,
+        "extra_skill_marks": [item.strip() for item in action.get("extra_skill_marks") or [] if isinstance(item, str) and item.strip()],
+        "encounter": action.get("encounter") if isinstance(action.get("encounter"), dict) else {},
+        "combatants": [dict(item) for item in action.get("combatants") or [] if isinstance(item, dict)],
     }
     _apply_symptom_penalty(prepared)
     rng = random.Random(prepared["seed"]) if prepared["seed"] is not None else random.Random()
@@ -404,6 +514,15 @@ def _fill_click(action: dict, rng: random.Random) -> None:
                 action["roll"] = roll_d100(rng)["roll"]
         elif action.get("psychoanalysis_roll") is None:
             action["psychoanalysis_roll"] = roll_d100(rng)["roll"]
+        return
+    if kind == "tome_skim" and action.get("roll") is None and not action.get("skip_read_check"):
+        action["roll"] = roll_d100(rng)["roll"]
+        return
+    if kind == "learn_spell" and action.get("roll") is None:
+        action["roll"] = roll_d100(rng)["roll"]
+        return
+    if kind in {"luck_recover", "training"} and action.get("roll") is None:
+        action["roll"] = roll_d100(rng)["roll"]
         return
     if kind == "self_help" and action.get("roll") is None:
         if action.get("use_key_connection"):
@@ -450,10 +569,41 @@ def _fill_auto(action: dict, rng: random.Random) -> None:
         action["roll"] = roll_d100(rng)["roll"]
 
 
+def _shot_malfunction(action: dict) -> int | None:
+    """显式故障值优先。0 表示不检查。没写时才看攻击者身上的武器故障值。"""
+    raw = action.get("malfunction")
+    if raw is None:
+        person = action.get("attacker") if isinstance(action.get("attacker"), dict) else {}
+        raw = person.get("malfunction")
+    if isinstance(raw, bool) or not isinstance(raw, int) or raw <= 0:
+        return None
+    return raw
+
+
 def _settle(action: dict, rng: random.Random) -> dict:
     rng.setstate(action["_rng_state"])
     queue = list(action["queue"])
     kind = action["kind"]
+    if kind == "encounter_start":
+        combatants = action.get("combatants") or []
+        if not combatants:
+            raise ValueError("开始遭遇需要参战名单")
+        encounter = action.get("encounter") if isinstance(action.get("encounter"), dict) else {}
+        return {
+            "pending": None,
+            "encounter": start_encounter(
+                combatants,
+                notes=encounter.get("notes", ""),
+                foes=list(encounter.get("foes") or []),
+            ),
+        }
+    if kind == "encounter_next":
+        encounter = action.get("encounter") if isinstance(action.get("encounter"), dict) else {}
+        combatants = action.get("combatants") if isinstance(action.get("combatants"), list) else encounter.get("combatants")
+        if not combatants:
+            raise ValueError("没有可推进的遭遇")
+        result = advance_encounter(encounter, combatants)
+        return {"pending": None, "encounter": result, "kp_note": result.get("kp_note", "")}
     if kind == "talk":
         return {"pending": None, "kind": "talk"}
     if kind == "wait":
@@ -516,10 +666,19 @@ def _settle(action: dict, rng: random.Random) -> dict:
             queue,
             action["bonus_dice"],
             action["penalty_dice"],
+            malfunction=_shot_malfunction(action),
+            fault_kind=action.get("fault_kind"),
         )
         if isinstance(magazine, int) and not isinstance(magazine, bool):
             note_spent_round(result, magazine, 1)
         return result
+    if kind == "reload":
+        return reload_magazine(
+            action.get("magazine"),
+            weapon_id=action.get("weapon_id"),
+            capacity=action.get("capacity"),
+            load=action.get("load") or "full",
+        )
     if kind == "autofire":
         return _settle_autofire(action, rng, queue)
     if kind == "semiauto":
@@ -553,7 +712,7 @@ def _settle(action: dict, rng: random.Random) -> dict:
     if kind == "sanity":
         if action["current"] is None or not action["success"] or not action["failure"]:
             raise ValueError("理智检定需要当前理智、成功损失和失败损失")
-        return resolve_sanity(
+        result = resolve_sanity(
             current=action["current"],
             maximum=action["maximum"],
             success=action["success"],
@@ -565,6 +724,7 @@ def _settle(action: dict, rng: random.Random) -> dict:
             day_start=action["day_start"],
             lost_today=action["lost_today"],
         )
+        return _apply_habit_to_sanity(action, result)
     if kind == "insight":
         if action["intelligence"] is None:
             raise ValueError("智力检定缺少智力")
@@ -611,6 +771,48 @@ def _settle(action: dict, rng: random.Random) -> dict:
             new_key_connection=action.get("new_key_connection") or None,
             promote_to_key_connection=bool(action.get("promote_to_key_connection")),
             forbidden=bool(action.get("forbidden")),
+        )
+    if kind == "luck_recover":
+        return resolve_luck_recover(action.get("luck"), action.get("roll"), rng, queue)
+    if kind == "habit_fear":
+        return tick_habit_fear(action.get("habit_fear") or [])
+    if kind in {"tome_skim", "tome_study", "learn_spell"}:
+        return _settle_tome(kind, action, rng, queue)
+    if kind == "background":
+        return apply_background_edit(
+            entries=action.get("entries") or [],
+            key_connection=action.get("key_connection") or None,
+            key_connection_entry_id=action.get("key_connection_entry_id") or None,
+            op=action.get("op") or "",
+            entry_id=action.get("entry_id") or None,
+            category=action.get("category") or None,
+            text=action.get("text") or "",
+            actor="player",
+        )
+    if kind == "economy":
+        if action.get("credit") is None:
+            raise ValueError("经济回顾需要信用评级")
+        return resolve_economy_review(
+            credit=action["credit"],
+            cash=action.get("cash"),
+            assets=action.get("assets"),
+            outcome=action.get("outcome") or "unchanged",
+            era=action.get("era") or "1920s",
+            social_security=bool(action.get("social_security")),
+            target_band=action.get("target_band") or None,
+            rng=rng,
+            queue=queue,
+        )
+    if kind == "training":
+        if action.get("skill_value") is None:
+            raise ValueError("训练需要技能值")
+        return resolve_training(
+            action.get("skill_label") or "",
+            action.get("skill_value"),
+            action.get("roll"),
+            rng,
+            queue,
+            months=action.get("months") if action.get("months") is not None else 4,
         )
     if kind == "development":
         return resolve_development_phase(
@@ -861,6 +1063,46 @@ def _roll_events(action: dict, result: dict) -> list[dict]:
                 }
             )
         return events
+    if kind == "luck_recover" and result.get("roll") is not None:
+        return [
+            {
+                "event": "roll",
+                "data": {
+                    "kind": "幸运回复",
+                    "roll": result.get("roll"),
+                    "improved": bool(result.get("improved")),
+                    "luck": result.get("luck"),
+                    "luck_delta": result.get("luck_delta") or 0,
+                },
+            }
+        ]
+    if kind in {"tome_skim", "learn_spell"} and result.get("roll") is not None:
+        return [
+            {
+                "event": "roll",
+                "data": {
+                    "kind": "阅读" if kind == "tome_skim" else "学法术",
+                    "roll": result.get("roll"),
+                    "level": result.get("level"),
+                    "success": result.get("success"),
+                    "skill": result.get("title"),
+                },
+            }
+        ]
+    if kind == "training" and result.get("roll") is not None:
+        return [
+            {
+                "event": "roll",
+                "data": {
+                    "kind": "训练",
+                    "skill": result.get("label"),
+                    "roll": result.get("roll"),
+                    "improved": bool(result.get("improved")),
+                    "gain": result.get("gain") or 0,
+                    "total": result.get("total"),
+                },
+            }
+        ]
     if kind == "self_help" and result.get("roll") is not None:
         data = {
             "kind": "自救",
@@ -910,6 +1152,12 @@ def _vitals(action: dict, result: dict) -> dict:
             )
             if isinstance(person.get("disadvantage_mode"), str):
                 people[-1]["disadvantage_mode"] = person["disadvantage_mode"]
+            for flag in ("bite_held", "bite_holding"):
+                people[-1][flag] = bool(person.get(flag))
+            if person.get("bite_holder_id"):
+                people[-1]["bite_holder_id"] = person["bite_holder_id"]
+            if person.get("bite_kind"):
+                people[-1]["bite_kind"] = person["bite_kind"]
             for stat in ("str", "con", "pow", "dex", "app"):
                 value = person.get(stat)
                 if isinstance(value, int) and not isinstance(value, bool):
@@ -922,6 +1170,14 @@ def _vitals(action: dict, result: dict) -> dict:
         "temporary_gate": result.get("temporary_gate"),
         "maneuver": result.get("maneuver_result"),
     }
+    if "encounter" in result:
+        data["encounter"] = result["encounter"]
+    if isinstance(result.get("raw_damage"), int) and not isinstance(result.get("raw_damage"), bool):
+        data["raw_damage"] = result["raw_damage"]
+    if isinstance(result.get("after_half"), int) and not isinstance(result.get("after_half"), bool):
+        data["after_half"] = result["after_half"]
+    if isinstance(result.get("note"), str) and result["note"]:
+        data["note"] = result["note"]
     left = result.get("magazine_left")
     if isinstance(left, int) and not isinstance(left, bool) and left >= 0:
         data["magazine_left"] = left
@@ -1017,6 +1273,79 @@ def _vitals(action: dict, result: dict) -> dict:
     mark = result.get("skill_mark")
     if isinstance(mark, str) and mark.strip():
         data["skill_mark"] = mark.strip()
+    if not result.get("pending") and isinstance(result.get("habit_fear"), list):
+        data["habit_fear"] = result["habit_fear"]
+    if action.get("kind") == "luck_recover" and not result.get("pending"):
+        if isinstance(result.get("luck"), int) and not isinstance(result.get("luck"), bool):
+            data["luck"] = result["luck"]
+        if isinstance(result.get("luck_delta"), int) and not isinstance(result.get("luck_delta"), bool):
+            data["luck_delta"] = result["luck_delta"]
+    if action.get("kind") in {"tome_skim", "tome_study", "learn_spell"} and not result.get("pending"):
+        delta = result.get("mythos_delta")
+        if isinstance(delta, int) and not isinstance(delta, bool) and delta > 0 and isinstance(result.get("mythos"), int) and not isinstance(result.get("mythos"), bool):
+            data["mythos"] = result["mythos"]
+            data["skills_patch"] = [{"label": "克苏鲁神话", "total": result["mythos"]}]
+        if isinstance(result.get("san"), int) and not isinstance(result.get("san"), bool):
+            data["san"] = result["san"]
+        if isinstance(result.get("san_max"), int) and not isinstance(result.get("san_max"), bool):
+            data["san_max"] = result["san_max"]
+        if isinstance(result.get("san_loss"), int) and not isinstance(result.get("san_loss"), bool):
+            data["san_loss"] = result["san_loss"]
+        if isinstance(result.get("tomes"), list):
+            data["tomes"] = result["tomes"]
+        data["tome_study_active"] = result.get("tome_study_active")
+        if isinstance(result.get("spells"), list):
+            data["spells"] = result["spells"]
+        added = result.get("marks_added")
+        if isinstance(added, list) and added:
+            data["skill_marks_added"] = added
+        if isinstance(result.get("kp_note"), str):
+            data["kp_note"] = result["kp_note"]
+        if isinstance(result.get("weeks"), int) and not isinstance(result.get("weeks"), bool):
+            data["weeks"] = result["weeks"]
+    if action.get("kind") == "background" and not result.get("pending"):
+        if isinstance(result.get("background_entries"), list):
+            data["background_entries"] = result["background_entries"]
+        data["key_connection"] = result.get("key_connection")
+        data["key_connection_entry_id"] = result.get("key_connection_entry_id")
+        if isinstance(result.get("kp_note"), str):
+            data["kp_note"] = result["kp_note"]
+    if action.get("kind") == "economy" and not result.get("pending"):
+        if isinstance(result.get("credit"), int) and not isinstance(result.get("credit"), bool):
+            data["credit"] = result["credit"]
+            data["skills_patch"] = [{"label": "信用评级", "total": result["credit"]}]
+        for key in ("cash", "assets", "spending_level"):
+            if isinstance(result.get(key), (int, float)) and not isinstance(result.get(key), bool):
+                data[key] = result[key]
+        if isinstance(result.get("credit_delta"), int) and not isinstance(result.get("credit_delta"), bool):
+            data["credit_delta"] = result["credit_delta"]
+        if isinstance(result.get("living_standard"), str):
+            data["living_standard"] = result["living_standard"]
+        if isinstance(result.get("table_cash"), (int, float)) and not isinstance(result.get("table_cash"), bool):
+            data["table_cash"] = result["table_cash"]
+        if result.get("economy_hard_times") is True:
+            data["economy_hard_times"] = True
+        if isinstance(result.get("reason"), str) and result["reason"]:
+            data["reason"] = result["reason"]
+        if isinstance(result.get("kp_note"), str):
+            data["kp_note"] = result["kp_note"]
+        if isinstance(result.get("rolls"), list):
+            data["economy_rolls"] = result["rolls"]
+    if action.get("kind") == "training" and not result.get("pending"):
+        label = result.get("label")
+        total = result.get("total")
+        if isinstance(label, str) and label and isinstance(total, int) and not isinstance(total, bool):
+            data["skills_patch"] = [{"label": label, "total": total}]
+            data["training"] = {
+                "label": label,
+                "roll": result.get("roll"),
+                "improved": bool(result.get("improved")),
+                "gain": result.get("gain") or 0,
+                "total": total,
+            }
+        data["san_delta"] = 0
+        if isinstance(result.get("kp_note"), str):
+            data["kp_note"] = result["kp_note"]
     if action.get("kind") == "development" and not result.get("pending"):
         items = [item for item in result.get("items") or [] if isinstance(item, dict)]
         data["development"] = items
@@ -1032,6 +1361,145 @@ def _vitals(action: dict, result: dict) -> dict:
         if isinstance(result.get("kp_note"), str):
             data["kp_note"] = result["kp_note"]
     return _tag_symptom(data, action)
+
+
+def _optional_money(value: object) -> int | float | None:
+    if value is None:
+        return None
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or value < 0:
+        return None
+    if isinstance(value, float) and value.is_integer():
+        return int(value)
+    return value
+
+
+def _settle_tome(kind: str, action: dict, rng: random.Random, queue: list[int]) -> dict:
+    spec = _tome_spec(action)
+    shared = {
+        "tome": spec,
+        "tomes": action.get("tomes") or [],
+        "tome_study_active": action.get("tome_study_active"),
+        "abandon": bool(action.get("abandon")),
+    }
+    if kind == "tome_skim":
+        return resolve_tome_skim(
+            **shared,
+            mythos=action.get("mythos") if action.get("mythos") is not None else 0,
+            san=action.get("san") if action.get("san") is not None else 0,
+            san_max=action.get("san_max"),
+            language_value=action.get("language_value"),
+            roll=action.get("roll"),
+            read_difficulty=action.get("read_difficulty") or "hard",
+            skip_read_check=bool(action.get("skip_read_check")),
+            believer=action.get("believer") is not False,
+            rng=rng,
+            queue=queue,
+        )
+    if kind == "tome_study":
+        return resolve_tome_study(
+            **shared,
+            mythos=action.get("mythos") if action.get("mythos") is not None else 0,
+            san=action.get("san") if action.get("san") is not None else 0,
+            san_max=action.get("san_max"),
+            believer=action.get("believer") is not False,
+            study_pass=action.get("study_pass"),
+            extra_skill_marks=action.get("extra_skill_marks") or [],
+            skill_marks=action.get("skill_marks") or [],
+            rng=rng,
+            queue=queue,
+        )
+    return resolve_learn_spell(
+        **shared,
+        spell_name=action.get("spell_name") or "",
+        spells=action.get("spells") or [],
+        intelligence=action.get("intelligence"),
+        roll=action.get("roll"),
+        weeks=action.get("weeks"),
+        allow_any_spell=False,
+        san=action.get("san") if action.get("san") is not None else 0,
+        san_max=action.get("san_max"),
+        mythos=action.get("mythos") if action.get("mythos") is not None else 0,
+        rng=rng,
+        queue=queue,
+    )
+
+
+def _tome_spec(action: dict) -> dict:
+    spec: dict = {}
+    if action.get("tome_id"):
+        spec["tome_id"] = action["tome_id"]
+    for key in ("title", "language", "san_loss"):
+        if action.get(key):
+            spec[key] = action[key]
+    for key in ("cmi", "cmf", "mythos_rating", "study_weeks"):
+        if action.get(key) is not None:
+            spec[key] = action[key]
+    if action.get("spell_hints"):
+        spec["spell_hints"] = action["spell_hints"]
+    return spec
+
+
+def _tome_text(resolution: dict) -> str:
+    title = resolution.get("title") or "这本书"
+    if resolution.get("op") == "skim" and not resolution.get("success"):
+        return "没有读懂。不加神话，也不失去理智。"
+    if resolution.get("op") == "skim":
+        return f"泛读了《{title}》。克苏鲁神话 {resolution.get('mythos_before')} 到 {resolution.get('mythos')}。理智 {resolution.get('san')}，最大理智 {resolution.get('san_max')}。"
+    if resolution.get("op") == "study":
+        return f"精读了《{title}》。这一轮是 {resolution.get('weeks')} 周。克苏鲁神话 {resolution.get('mythos_before')} 到 {resolution.get('mythos')}。理智 {resolution.get('san')}，最大理智 {resolution.get('san_max')}。"
+    name = resolution.get("spell_name") or "法术"
+    if resolution.get("success") and resolution.get("learned") is False:
+        return f"已经会{name}。花费 {resolution.get('weeks')} 周。学习法术不失去理智。"
+    if resolution.get("success"):
+        return f"学会了{name}。花费 {resolution.get('weeks')} 周。学习法术不失去理智。"
+    return f"没有学会{name}。花费 {resolution.get('weeks')} 周。学习法术不失去理智。"
+
+
+def _background_text(resolution: dict) -> str:
+    key = resolution.get("key_connection")
+    if isinstance(key, str) and key.strip():
+        return f"背景已记下。关键连接是{key.strip()}。"
+    return "背景已记下。现在没有关键连接。"
+
+
+def _economy_text(resolution: dict) -> str:
+    before = resolution.get("credit_before")
+    after = resolution.get("credit")
+    cash = resolution.get("cash")
+    assets = resolution.get("assets")
+    lines = [f"信用评级从 {before} 到 {after}。现金 {cash}，其他资产 {assets}。"]
+    reason = resolution.get("reason")
+    if isinstance(reason, str) and reason:
+        lines.append(reason)
+    note = resolution.get("kp_note")
+    if isinstance(note, str) and note:
+        lines.append(note)
+    return "".join(lines)
+
+
+def _apply_habit_to_sanity(action: dict, result: dict) -> dict:
+    """带了存在名字时，按账本截断这次理智损失，并写回累计。"""
+    creature = action.get("creature") or ""
+    if not creature or result.get("pending"):
+        return result
+    rolled = result.get("loss") if isinstance(result.get("loss"), int) and not isinstance(result.get("loss"), bool) else 0
+    capped = apply_habit_cap(action.get("habit_fear") or [], creature, rolled, cap=action.get("habit_cap"))
+    actual = capped["actual"]
+    current = action.get("current") if isinstance(action.get("current"), int) and not isinstance(action.get("current"), bool) else 0
+    maximum = action.get("maximum") if isinstance(action.get("maximum"), int) and not isinstance(action.get("maximum"), bool) else 99
+    lost_today = action.get("lost_today") if isinstance(action.get("lost_today"), int) and not isinstance(action.get("lost_today"), bool) else 0
+    san = min(maximum, max(0, current - actual))
+    lost = lost_today + actual
+    day_start = action.get("day_start")
+    result["loss"] = actual
+    result["san"] = san
+    result["lost_today"] = lost
+    result["temporary_gate"] = actual >= 5 and san > 0
+    result["permanent"] = san == 0
+    result["indefinite"] = bool(isinstance(day_start, int) and not isinstance(day_start, bool) and day_start > 0 and lost >= fifth_value(day_start) and san > 0)
+    result["habit_fear"] = capped["habit_fear"]
+    result["habit_rolled"] = capped["rolled_loss"]
+    return result
 
 
 def _development_text(resolution: dict) -> str:
@@ -1382,6 +1850,13 @@ def _clicked_roll(action: dict, rng: random.Random) -> int:
 def _click_maneuver(action: dict, rng: random.Random) -> None:
     attacker = action.get("attacker") or {}
     defender = action.get("defender") or {}
+    if action.get("effect") in {"escape_bite", "挣脱咬住"}:
+        if not attacker.get("auto") and action["attacker_roll"] is None:
+            action["attacker_roll"] = roll_d100(rng)["roll"]
+            return
+        if not defender.get("auto") and action["defender_roll"] is None and action["attacker_roll"] is not None:
+            action["defender_roll"] = roll_d100(rng)["roll"]
+        return
     budget = maneuver_dice_budget(attacker, defender, action.get("bonus_dice") or 0, action.get("penalty_dice") or 0)
     if not budget["possible"]:
         return
@@ -1420,6 +1895,12 @@ def _click_pow(action: dict, rng: random.Random) -> None:
 def _auto_maneuver(action: dict, rng: random.Random) -> None:
     attacker = action.get("attacker") or {}
     defender = action.get("defender") or {}
+    if action.get("effect") in {"escape_bite", "挣脱咬住"}:
+        if attacker.get("auto") and action["attacker_roll"] is None:
+            action["attacker_roll"] = roll_d100(rng)["roll"]
+        if defender.get("auto") and action["defender_roll"] is None and action["attacker_roll"] is not None:
+            action["defender_roll"] = roll_d100(rng)["roll"]
+        return
     budget = maneuver_dice_budget(attacker, defender, action.get("bonus_dice") or 0, action.get("penalty_dice") or 0)
     if not budget["possible"]:
         return
@@ -1515,6 +1996,18 @@ def _rule_query(action: dict) -> str:
         return "幕间成长"
     if kind == "self_help":
         return "自救"
+    if kind == "luck_recover":
+        return "回复幸运值"
+    if kind == "habit_fear":
+        return "习惯恐惧"
+    if kind == "training":
+        return "训练"
+    if kind == "economy":
+        return "信用评级"
+    if kind in {"tome_skim", "tome_study", "learn_spell"}:
+        return "阅读魔法书"
+    if kind == "background":
+        return "调查员背景"
     if kind == "psycho_cure":
         return "精神分析"
     return ""

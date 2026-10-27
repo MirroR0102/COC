@@ -12,6 +12,9 @@ from pathlib import Path
 
 from app.config import BACKEND_DIR
 from app.rules.development import add_mark
+from app.rules.background import normalize_entries
+from app.rules.mythos_tomes import normalize_tomes
+from app.rules.habit_fear import normalize_habit_fear
 from app.scenarios.loader import require_scenario
 
 _LOCK = threading.Lock()
@@ -53,6 +56,8 @@ def create_session(body: dict, owner_id: str | None = None) -> dict:
     owner = _owner_id(owner_id)
     if owner:
         document["owner_id"] = owner
+    if body.get("encounter") is not None:
+        document["encounter"] = _encounter(body.get("encounter"))
     with _LOCK:
         _write(document)
     return document
@@ -138,6 +143,9 @@ def update_session(session_id: str, patch: dict) -> dict:
                 document["investigator"]["magazine"] = None
             else:
                 document["investigator"]["magazine"] = _nonneg(value, "magazine")
+        if "encounter" in patch:
+            existing = document.get("encounter") if isinstance(document.get("encounter"), dict) else {}
+            document["encounter"] = _encounter({**existing, **(patch.get("encounter") or {})})
         if patch.get("investigator") is not None:
             _reject_sheet_edits(document["investigator"], patch["investigator"])
             incoming = patch["investigator"]
@@ -251,6 +259,29 @@ def _apply_vitals(document: dict, data: dict) -> None:
     if "key_connection" in data:
         raw_key = data.get("key_connection")
         investigator["key_connection"] = raw_key.strip() if isinstance(raw_key, str) and raw_key.strip() else None
+    if "key_connection_entry_id" in data:
+        raw_id = data.get("key_connection_entry_id")
+        investigator["key_connection_entry_id"] = raw_id.strip() if isinstance(raw_id, str) and raw_id.strip() else None
+    if isinstance(data.get("background_entries"), list):
+        investigator["background_entries"] = normalize_entries(data["background_entries"])
+    if isinstance(data.get("san_max"), int) and not isinstance(data.get("san_max"), bool) and data["san_max"] >= 0:
+        investigator["san_max"] = data["san_max"]
+    if isinstance(data.get("mythos"), int) and not isinstance(data.get("mythos"), bool) and data["mythos"] >= 0:
+        _ensure_skill(investigator, "克苏鲁神话", data["mythos"])
+    if isinstance(data.get("tomes"), list):
+        investigator["tomes"] = normalize_tomes(data["tomes"])
+    if "tome_study_active" in data:
+        active = data.get("tome_study_active")
+        investigator["tome_study_active"] = active.strip() if isinstance(active, str) and active.strip() else None
+    if isinstance(data.get("spells"), list):
+        investigator["spells"] = _spell_names(data["spells"])
+    added = data.get("skill_marks_added")
+    if isinstance(added, list):
+        held = investigator.get("skill_marks") if isinstance(investigator.get("skill_marks"), list) else []
+        for item in added:
+            if isinstance(item, str):
+                held = add_mark(held, item)
+        investigator["skill_marks"] = held
     if isinstance(data.get("background_anchor"), str) and data["background_anchor"].strip():
         investigator["background_anchor"] = data["background_anchor"].strip()
     lost = data.get("san_lost_today")
@@ -273,6 +304,21 @@ def _apply_vitals(document: dict, data: dict) -> None:
         _apply_skill_patch(investigator, patch)
     if data.get("clear_skill_marks") is True:
         investigator["skill_marks"] = []
+    if isinstance(data.get("luck"), int) and not isinstance(data.get("luck"), bool):
+        stats = investigator.get("stats")
+        if not isinstance(stats, dict):
+            stats = {}
+            investigator["stats"] = stats
+        stats["LUCK"] = data["luck"]
+    if isinstance(data.get("habit_fear"), list):
+        investigator["habit_fear"] = normalize_habit_fear(data["habit_fear"])
+    for key in ("cash", "assets", "spending_level"):
+        if key in data:
+            investigator[key] = _money(data.get(key), key)
+    if isinstance(data.get("living_standard"), str) and data["living_standard"].strip():
+        investigator["living_standard"] = data["living_standard"].strip()
+    if data.get("economy_hard_times") is True:
+        investigator["economy_hard_times"] = True
     left = data.get("magazine_left")
     if isinstance(left, int) and not isinstance(left, bool) and left >= 0:
         investigator["magazine"] = left
@@ -281,6 +327,9 @@ def _apply_vitals(document: dict, data: dict) -> None:
         investigator["bout_rounds"] = rounds
     _apply_symptoms(investigator, data)
     _apply_combat_status(document, data)
+    _apply_encounter_vitals(document, data)
+    if isinstance(data.get("encounter"), dict):
+        document["encounter"] = _encounter(data["encounter"])
 
 
 def set_underlying_insanity(session_id: str, value: bool) -> None:
@@ -361,7 +410,9 @@ _STATUS_FLAGS = ("disarmed", "prone", "restrained", "moved", "disadvantaged", "k
 def _apply_combat_status(document: dict, data: dict) -> None:
     """只在战技已经 applied 时记下状态。未带这些字段的旧档保持原样。"""
     maneuver = data.get("maneuver") if isinstance(data.get("maneuver"), dict) else None
-    if not maneuver or maneuver.get("applied") is not True:
+    if not maneuver:
+        return
+    if maneuver.get("applied") is not True and maneuver.get("bite_cleared") is not True:
         return
     people = data.get("people") if isinstance(data.get("people"), list) else []
     board = document.get("combat_status")
@@ -372,6 +423,13 @@ def _apply_combat_status(document: dict, data: dict) -> None:
     identity.discard("")
     characteristic = maneuver.get("characteristic")
     remaining = maneuver.get("remaining")
+    if maneuver.get("bite_cleared"):
+        for row in board.values():
+            if isinstance(row, dict):
+                for key in ("bite_held", "bite_holding", "bite_holder_id", "bite_target_id", "bite_kind", "bite_damage"):
+                    row.pop(key, None)
+        for key in ("bite_held", "bite_holding", "bite_holder_id", "bite_target_id", "bite_kind", "bite_damage"):
+            investigator.pop(key, None)
     for person in people:
         if not isinstance(person, dict):
             continue
@@ -382,6 +440,14 @@ def _apply_combat_status(document: dict, data: dict) -> None:
         for key in _STATUS_FLAGS:
             if person.get(key) is True:
                 current[key] = True
+        if person.get("bite_held") is True:
+            current["bite_held"] = True
+        if person.get("bite_holding") is True:
+            current["bite_holding"] = True
+        if person.get("bite_holder_id"):
+            current["bite_holder_id"] = person["bite_holder_id"]
+        if person.get("bite_kind"):
+            current["bite_kind"] = person["bite_kind"]
         mode = person.get("disadvantage_mode")
         if isinstance(mode, str) and mode:
             current["disadvantage_mode"] = mode
@@ -400,6 +466,14 @@ def _apply_combat_status(document: dict, data: dict) -> None:
         for key in _STATUS_FLAGS:
             if current.get(key) is True:
                 investigator[key] = True
+        if current.get("bite_held") is True:
+            investigator["bite_held"] = True
+            if current.get("bite_holder_id"):
+                investigator["bite_holder_id"] = current["bite_holder_id"]
+            if current.get("bite_kind"):
+                investigator["bite_kind"] = current["bite_kind"]
+        if current.get("bite_holding") is True:
+            investigator["bite_holding"] = True
         if isinstance(current.get("disadvantage_mode"), str):
             investigator["disadvantage_mode"] = current["disadvantage_mode"]
         if isinstance(characteristic, str) and characteristic in current:
@@ -409,6 +483,32 @@ def _apply_combat_status(document: dict, data: dict) -> None:
                 investigator["stats"] = stats
             stats[characteristic.upper()] = current[characteristic]
     document["combat_status"] = board
+
+
+def _apply_encounter_vitals(document: dict, data: dict) -> None:
+    """把体征事件里的参战者生命同步到 encounter.combatants。"""
+    encounter = document.get("encounter")
+    if not isinstance(encounter, dict):
+        return
+    combatants = encounter.get("combatants")
+    if not isinstance(combatants, list):
+        return
+    people = data.get("people") if isinstance(data.get("people"), list) else []
+    for person in people:
+        if not isinstance(person, dict):
+            continue
+        pid = person.get("id")
+        if not isinstance(pid, str) or not pid.strip():
+            continue
+        for combatant in combatants:
+            if not isinstance(combatant, dict) or combatant.get("id") != pid:
+                continue
+            hp = person.get("hp")
+            if isinstance(hp, int) and not isinstance(hp, bool):
+                combatant["hp"] = max(0, hp)
+                if combatant["hp"] <= 0:
+                    combatant["dead"] = True
+            break
 
 
 def _vital_summary(data: dict) -> str:
@@ -423,11 +523,77 @@ def _vital_summary(data: dict) -> str:
 def _reject_sheet_edits(current: dict, incoming: object) -> None:
     if not isinstance(incoming, dict):
         raise ValueError("investigator 必须是对象")
-    for key in ("hp", "max_hp", "mp", "san", "stats", "skills", "derived"):
+    for key in ("hp", "max_hp", "mp", "san", "san_max", "stats", "skills", "derived", "habit_fear", "cash", "assets", "spending_level", "living_standard", "economy_hard_times"):
         if key not in incoming:
             continue
         if incoming[key] != current.get(key):
             raise ValueError("存档不能直接改生命、魔法、理智、属性或技能。这些数字只在建卡时记入，或由规则回合写回。")
+    _reject_background_edits(current, incoming)
+
+
+def _reject_background_edits(current: dict, incoming: dict) -> None:
+    if "key_connection" in incoming and _blank_text(incoming.get("key_connection")) != _blank_text(current.get("key_connection")):
+        raise ValueError("关键连接只能在幕间背景编辑或自救里改。")
+    if "key_connection_entry_id" in incoming and _blank_text(incoming.get("key_connection_entry_id")) != _blank_text(current.get("key_connection_entry_id")):
+        raise ValueError("关键连接只能在幕间背景编辑或自救里改。")
+    if "background_entries" in incoming:
+        _reject_locked_entry_change(current.get("background_entries"), incoming.get("background_entries"))
+    if "tomes" in incoming and normalize_tomes(incoming.get("tomes")) != normalize_tomes(current.get("tomes")):
+        raise ValueError("存档不能改神话书进度。")
+    if "spells" in incoming and _spell_names(incoming.get("spells")) != _spell_names(current.get("spells")):
+        raise ValueError("存档不能改已学法术。")
+    if "tome_study_active" in incoming and _blank_text(incoming.get("tome_study_active")) != _blank_text(current.get("tome_study_active")):
+        raise ValueError("存档不能改正在研究的神话书。")
+    for key, label in (("phobias", "恐惧"), ("manias", "躁狂")):
+        if key not in incoming:
+            continue
+        current_rows = _clean_symptom_list(current.get(key) if isinstance(current.get(key), list) else [])
+        incoming_rows = _clean_symptom_list(incoming.get(key) if isinstance(incoming.get(key), list) else [])
+        if incoming_rows != current_rows:
+            raise ValueError(f"{label}不能在保存备注时删除。请使用精神分析消除。")
+
+
+def _reject_locked_entry_change(current_raw: object, incoming_raw: object) -> None:
+    current_rows = normalize_entries(current_raw)
+    incoming_rows = normalize_entries(incoming_raw if isinstance(incoming_raw, list) else [])
+    incoming_by_id = {item["id"]: item for item in incoming_rows}
+    for entry in current_rows:
+        if not entry["locked"] and entry["source"] != "keeper":
+            continue
+        found = incoming_by_id.get(entry["id"])
+        if found is None or found["text"] != entry["text"] or found["category"] != entry["category"] or not found["locked"]:
+            raise ValueError("存档不能改锁定的背景，也不能删掉守秘人条目。")
+
+
+def _ensure_skill(investigator: dict, label: str, total: int) -> None:
+    skills = investigator.get("skills")
+    if not isinstance(skills, list):
+        skills = []
+        investigator["skills"] = skills
+    for skill in skills:
+        if isinstance(skill, dict) and (skill.get("label") == label or skill.get("name") == label):
+            skill["name"] = label
+            skill["label"] = label
+            skill["total"] = total
+            return
+    skills.append({"name": label, "label": label, "total": total})
+
+
+def _spell_names(raw: object) -> list[str]:
+    if not isinstance(raw, list):
+        return []
+    found = []
+    for item in raw:
+        if isinstance(item, str) and item.strip() and item.strip() not in found:
+            found.append(item.strip()[:40])
+    return found
+
+
+def _blank_text(value: object) -> str | None:
+    if not isinstance(value, str):
+        return None
+    text = value.strip()
+    return text or None
 
 
 def _investigator(raw: object) -> dict:
@@ -465,12 +631,35 @@ def _investigator(raw: object) -> dict:
     if "key_connection" in raw:
         raw_key = raw.get("key_connection")
         data["key_connection"] = raw_key.strip() if isinstance(raw_key, str) and raw_key.strip() else None
+    if "key_connection_entry_id" in raw:
+        raw_id = raw.get("key_connection_entry_id")
+        data["key_connection_entry_id"] = raw_id.strip() if isinstance(raw_id, str) and raw_id.strip() else None
+    if isinstance(raw.get("background_entries"), list):
+        data["background_entries"] = normalize_entries(raw["background_entries"])
+    if isinstance(raw.get("san_max"), int) and not isinstance(raw.get("san_max"), bool) and raw["san_max"] >= 0:
+        data["san_max"] = raw["san_max"]
+    if isinstance(raw.get("tomes"), list):
+        data["tomes"] = normalize_tomes(raw["tomes"])
+    if "tome_study_active" in raw:
+        active = raw.get("tome_study_active")
+        data["tome_study_active"] = active.strip() if isinstance(active, str) and active.strip() else None
+    if isinstance(raw.get("spells"), list):
+        data["spells"] = _spell_names(raw["spells"])
     if isinstance(raw.get("background_anchor"), str) and raw["background_anchor"].strip():
         data["background_anchor"] = raw["background_anchor"].strip()
     if "treatment_blocked_next" in raw:
         data["treatment_blocked_next"] = bool(raw.get("treatment_blocked_next"))
     if isinstance(raw.get("treatment_care"), str) and raw["treatment_care"].strip():
         data["treatment_care"] = raw["treatment_care"].strip()
+    if isinstance(raw.get("habit_fear"), list):
+        data["habit_fear"] = normalize_habit_fear(raw["habit_fear"])
+    for key in ("cash", "assets", "spending_level"):
+        if key in raw:
+            data[key] = _money(raw.get(key), key)
+    if isinstance(raw.get("living_standard"), str) and raw["living_standard"].strip():
+        data["living_standard"] = raw["living_standard"].strip()
+    if raw.get("economy_hard_times") is True:
+        data["economy_hard_times"] = True
     if isinstance(raw.get("skill_marks"), list):
         marks: list[str] = []
         for item in raw["skill_marks"]:
@@ -508,6 +697,95 @@ def _clean_symptom_list(items: list) -> list:
             entry["latin"] = item["latin"].strip()
         cleaned.append(entry)
     return cleaned
+
+
+def _encounter(value: object) -> dict:
+    """只记遭遇名单快照与日程，不改调查员生命。"""
+    if not isinstance(value, dict):
+        raise ValueError("encounter 必须是对象")
+    foes = value.get("foes") or []
+    if not isinstance(foes, list) or len(foes) > 8:
+        raise ValueError("遭遇名单最多 8 个")
+    cleaned = []
+    for row in foes:
+        if not isinstance(row, dict):
+            raise ValueError("遭遇名单里的敌人必须是对象")
+        cleaned.append(_encounter_foe(row))
+    result: dict = {"foes": cleaned, "notes": _text(value.get("notes") or "", 500)}
+    round_ = value.get("round")
+    if isinstance(round_, int) and not isinstance(round_, bool) and round_ >= 1:
+        result["round"] = round_
+    order = value.get("order")
+    if isinstance(order, list):
+        result["order"] = [str(item).strip()[:40] for item in order if isinstance(item, str) and item.strip()]
+    active_index = value.get("active_index")
+    if isinstance(active_index, int) and not isinstance(active_index, bool):
+        result["active_index"] = max(0, active_index)
+    combatants = value.get("combatants")
+    if isinstance(combatants, list):
+        result["combatants"] = [_encounter_combatant(row) for row in combatants if isinstance(row, dict)]
+    return result
+
+
+def _encounter_foe(row: dict) -> dict:
+    db = row.get("db") if isinstance(row.get("db"), dict) else {"dice": 0, "sides": 0, "flat": 0}
+    return {
+        "id": _text(row.get("id"), 40),
+        "template": _text(row.get("template") or row.get("id"), 40),
+        "name": _text(row.get("name") or row.get("id"), 40),
+        "hp": _nonneg(int(row.get("hp") or 0), "hp") if not isinstance(row.get("hp"), bool) else _nonneg(0, "hp"),
+        "max_hp": _nonneg(int(row.get("max_hp") or row.get("hp") or 0), "max_hp"),
+        "dex": _nonneg(int(row.get("dex") or 0), "dex"),
+        "con": _nonneg(int(row.get("con") or 0), "con"),
+        "str": _nonneg(int(row.get("str") or 0), "str"),
+        "pow": _nonneg(int(row.get("pow") or 0), "pow"),
+        "fight": _nonneg(int(row.get("fight") or 0), "fight"),
+        "dodge": _nonneg(int(row.get("dodge") or 0), "dodge"),
+        "shoot": _nonneg(int(row.get("shoot") or 0), "shoot"),
+        "damage": _text(row.get("damage") or "1D3", 20),
+        "build": int(row.get("build") or 0),
+        "armor": _nonneg(int(row.get("armor") or 0), "armor"),
+        "firearm_damage_half": bool(row.get("firearm_damage_half")),
+        "impaling": bool(row.get("impaling")),
+        "auto": True,
+        "attacks_per_round": _nonneg(int(row.get("attacks_per_round") or 1), "attacks_per_round"),
+        "db": {
+            "dice": int(db.get("dice") or 0),
+            "sides": int(db.get("sides") or 0),
+            "flat": int(db.get("flat") or 0),
+        },
+        "san_loss": _text(row.get("san_loss") or "", 20),
+        "kp_note": _text(row.get("kp_note") or "", 200),
+    }
+
+
+def _encounter_combatant(row: dict) -> dict:
+    """只保留排序与生死判断需要的字段。"""
+    db = row.get("db") if isinstance(row.get("db"), dict) else {"dice": 0, "sides": 0, "flat": 0}
+    hp = row.get("hp")
+    max_hp = row.get("max_hp")
+    return {
+        "id": _text(row.get("id"), 40) or _text(row.get("template"), 40) or "敌人",
+        "dex": _nonneg(int(row.get("dex") or 0), "dex"),
+        "fight": _nonneg(int(row.get("fight") or 0), "fight"),
+        "firearm_ready": bool(row.get("firearm_ready")),
+        "dead": bool(row.get("dead")),
+        "hp": _nonneg(int(hp) if isinstance(hp, (int, float)) and not isinstance(hp, bool) else 0, "hp"),
+        "max_hp": _nonneg(int(max_hp) if isinstance(max_hp, (int, float)) and not isinstance(max_hp, bool) else (int(hp) if isinstance(hp, (int, float)) and not isinstance(hp, bool) else 0), "max_hp"),
+        "db": {
+            "dice": int(db.get("dice") or 0),
+            "sides": int(db.get("sides") or 0),
+            "flat": int(db.get("flat") or 0),
+        },
+    }
+
+
+def _money(value: object, label: str) -> int | float:
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or value < 0:
+        raise ValueError(f"{label} 必须是非负数字")
+    if isinstance(value, float) and value.is_integer():
+        return int(value)
+    return value
 
 
 def _nonneg(value: object, label: str) -> int:

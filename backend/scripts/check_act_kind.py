@@ -34,6 +34,7 @@ EXPECTED = {
     "melee",
     "maneuver",
     "shot",
+    "reload",
     "semiauto",
     "autofire",
     "seek_cover",
@@ -47,8 +48,18 @@ EXPECTED = {
     "development",
     "self_help",
     "psycho_cure",
+    "luck_recover",
+    "habit_fear",
+    "training",
+    "economy",
+    "background",
+    "tome_skim",
+    "tome_study",
+    "learn_spell",
     "phobia",
     "mania",
+    "encounter_start",
+    "encounter_next",
 }
 
 

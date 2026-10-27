@@ -23,6 +23,7 @@ class SessionIn(BaseModel):
     notes: str = ""
     scenario_id: str | None = None
     investigator: dict = Field(default_factory=dict)
+    encounter: dict | None = None
 
 
 class SessionUpdate(BaseModel):
@@ -34,6 +35,7 @@ class SessionUpdate(BaseModel):
     investigator: dict | None = None
     underlying_insanity: bool | None = None
     magazine: int | None = None
+    encounter: dict | None = None
 
 
 class CloneIn(BaseModel):
