@@ -2,12 +2,16 @@
 @import "tw-animate-css";
 @import "shadcn/tailwind.css";
 @import "@fontsource-variable/geist";
+/* 标题用思源宋体（SIL OFL）。用带 unicode-range 的切片版，浏览器只下载页面用到的字。 */
+@import "@fontsource/noto-serif-sc/300.css";
+@import "@fontsource/noto-serif-sc/500.css";
 
 @custom-variant dark (&:is(.dark *));
 
 @theme inline {
     --font-heading: var(--font-sans);
     --font-sans: 'Geist Variable', 'PingFang SC', 'Microsoft YaHei', sans-serif;
+    --font-title: 'Noto Serif SC', 'Songti SC', 'STSong', 'SimSun', serif;
     --color-sidebar-ring: var(--sidebar-ring);
     --color-sidebar-border: var(--sidebar-border);
     --color-sidebar-accent-foreground: var(--sidebar-accent-foreground);
@@ -72,7 +76,7 @@
     --chart-3: oklch(0.5 0.02 155);
     --chart-4: oklch(0.4 0.02 70);
     --chart-5: oklch(0.32 0.02 25);
-    --radius: 0.4rem;
+    --radius: 0.25rem;
     --sidebar: oklch(0.19 0.012 155);
     --sidebar-foreground: oklch(0.93 0.02 95);
     --sidebar-primary: oklch(0.8 0.045 85);
@@ -127,5 +131,20 @@
     }
   html {
     @apply font-sans;
+    color-scheme: dark;
     }
+}
+
+/* 大厅氛围：极轻的光晕和纸纹。只是背景，向下渐隐，不压正文。 */
+.hall-atmosphere {
+  position: absolute;
+  inset: 0;
+  z-index: -1;
+  pointer-events: none;
+  background-image:
+    radial-gradient(ellipse 60% 45% at 28% 18%, oklch(0.3 0.03 150 / 0.35), transparent 70%),
+    radial-gradient(ellipse 50% 40% at 85% 95%, oklch(0.3 0.04 75 / 0.14), transparent 70%),
+    url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='180' height='180'%3E%3Cfilter id='n'%3E%3CfeTurbulence type='fractalNoise' baseFrequency='.85' numOctaves='2' stitchTiles='stitch'/%3E%3CfeColorMatrix values='0 0 0 0 .9 0 0 0 0 .88 0 0 0 0 .8 0 0 0 .05 0'/%3E%3C/filter%3E%3Crect width='100%25' height='100%25' filter='url(%23n)'/%3E%3C/svg%3E");
+  background-size: auto, auto, 180px 180px;
+  mask-image: linear-gradient(to bottom, black 55%, transparent 100%);
 }

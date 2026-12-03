@@ -1,5 +1,6 @@
-import { useEffect, useMemo, useState } from 'react'
+import { useEffect, useMemo, useState, type ReactNode } from 'react'
 import { useNavigate } from 'react-router-dom'
+import { cn } from 'cn'
 import {
   adviseCreate,
   createSession,
@@ -21,9 +22,10 @@ import {
 } from '../api/client'
 import { CheckRow, Choice, Field, Notice, NumberStepper, PageIntro } from '../components/fields'
 import { INVESTIGATOR_KEY, blankRow, rowsFor, type AllocRow } from '../create/model'
+import { friendlyError, friendlyReason } from '../lib/friendly'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
-import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card'
+import { Card, CardContent } from '@/components/ui/card'
 import { Input } from '@/components/ui/input'
 import { Label } from '@/components/ui/label'
 import { Switch } from '@/components/ui/switch'
@@ -44,6 +46,7 @@ export default function Create() {
   const [age, setAge] = useState(30)
   const [derived, setDerived] = useState<DerivedSheet | null>(null)
   const [occupations, setOccupations] = useState<Occupation[]>([])
+  const [occupationsLoaded, setOccupationsLoaded] = useState(false)
   const [source, setSource] = useState('')
   const [query, setQuery] = useState('')
   const [occupation, setOccupation] = useState<Occupation | null>(null)
@@ -67,20 +70,22 @@ export default function Create() {
     const text = query.trim()
     return occupations
       .filter((item) => (source ? item.source === source : true))
-      .filter((item) => (text ? item.name.includes(text) || item.id.includes(text) : true))
-      .slice(0, 40)
+      .filter((item) => (text ? item.name.includes(text) : true))
   }, [occupations, query, source])
 
   useEffect(() => {
-    if (step !== 2 || occupations.length > 0) return
+    if (step !== 2 || occupationsLoaded) return
     let cancelled = false
     setBusy(true)
     listOccupations()
       .then((items) => {
-        if (!cancelled) setOccupations(items)
+        if (!cancelled) {
+          setOccupations(items)
+          setOccupationsLoaded(true)
+        }
       })
       .catch((err: unknown) => {
-        if (!cancelled) setError(err instanceof Error ? err.message : '职业列表加载失败')
+        if (!cancelled) setError(friendlyError(err, '职业列表暂时读不到，请稍后再试。'))
       })
       .finally(() => {
         if (!cancelled) setBusy(false)
@@ -88,7 +93,7 @@ export default function Create() {
     return () => {
       cancelled = true
     }
-  }, [occupations.length, step])
+  }, [occupationsLoaded, step])
 
   async function roll(again: boolean) {
     setError('')
@@ -99,9 +104,9 @@ export default function Create() {
       setRolled(result)
       setDerived(null)
       setSheet(null)
-      setNotice(again ? '已按规则重掷属性。' : '属性已由引擎掷出。')
+      setNotice(again ? '已重掷属性。' : '属性已掷出。')
     } catch (err: unknown) {
-      setError(err instanceof Error ? err.message : '属性掷骰失败')
+      setError(friendlyError(err, '属性没能掷出来，请稍后再试。'))
     } finally {
       setBusy(false)
     }
@@ -121,7 +126,7 @@ export default function Create() {
       setNotice('派生值已更新。年龄只改移动速度，不会自动扣属性。')
     } catch (err: unknown) {
       setDerived(null)
-      setError(err instanceof Error ? err.message : '派生计算失败')
+      setError(friendlyError(err, '派生值没能算出来，请稍后再试。'))
     } finally {
       setBusy(false)
     }
@@ -182,11 +187,11 @@ export default function Create() {
         savedAt: new Date().toISOString(),
       }
       sessionStorage.setItem(INVESTIGATOR_KEY, JSON.stringify(draft))
-      setNotice('技能分配已通过。摘要先记在本机浏览器，确认页可以再保存为会话。')
+      setNotice('技能分配已经通过。角色先记在这一页，确认之后可以写入调查记录。')
       setStep(3)
     } catch (err: unknown) {
       setSheet(null)
-      setError(err instanceof Error ? err.message : '技能分配被拒绝')
+      setError(friendlyReason(err, '这份技能分配没有通过，请检查点数后再确认。'))
     } finally {
       setBusy(false)
     }
@@ -223,7 +228,7 @@ export default function Create() {
       })
       setAdvice(result)
     } catch (err: unknown) {
-      setError(err instanceof Error ? err.message : '顾问没有返回建议')
+      setError(friendlyError(err, '顾问这会儿写不出来，可以稍后再试。'))
     } finally {
       setAdvisorBusy(false)
     }
@@ -242,138 +247,149 @@ export default function Create() {
     setNotice('已填入背景。属性和技能数字没有改。')
   }
 
+  function saveToRecords() {
+    if (!sheet || !derived || !stats) return
+    const name = investigatorName.trim() || '未名调查员'
+    setBusy(true)
+    setError('')
+    void createSession({
+      name,
+      notes: bio.trim() || undefined,
+      investigator: {
+        id: name,
+        name,
+        age,
+        stats,
+        derived,
+        skills: sheet.skills,
+        hp: derived.hp,
+        max_hp: derived.hp,
+        mp: derived.mp,
+        san: derived.sanity,
+      },
+    })
+      .then(() => setNotice('已经写入调查记录。回到大厅可以继续、复制或删除。'))
+      .catch((err: unknown) => setError(friendlyError(err, '没能记入调查记录，请稍后再试。')))
+      .finally(() => setBusy(false))
+  }
+
+  const locked = (index: number) => (index > 0 && !rolled) || (index > 1 && !derived) || (index > 2 && !sheet)
+
   return (
-    <div className="flex flex-col gap-4">
+    <div className="flex flex-col gap-6">
       <PageIntro kicker="建卡" title="创建调查员">
-        每一步的数字都来自规则接口。未花完的技能点不会保留，非法分配会停在这一页并说明原因。
+        先掷出属性，再选定职业并分配技能。数字都按规则算出；没用完的技能点不会留下来。分配不合法时会停在这一页，并说明原因。
       </PageIntro>
 
       <Tabs
         value={String(step)}
         onValueChange={(value) => {
           const index = Number(value)
-          const blocked = (index > 0 && !rolled) || (index > 1 && !derived) || (index > 2 && !sheet)
-          if (blocked) return
+          if (locked(index)) return
           setError('')
           setStep(index)
         }}
       >
-        <TabsList className="h-auto flex-wrap">
+        <TabsList variant="line" className="h-auto w-full justify-start gap-6 border-b border-border p-0 pb-1">
           {STEPS.map((label, index) => (
-            <TabsTrigger key={label} value={String(index)} disabled={(index > 0 && !rolled) || (index > 1 && !derived) || (index > 2 && !sheet)}>
+            <TabsTrigger key={label} value={String(index)} disabled={locked(index)} className="flex-none px-0.5 text-sm font-normal tracking-wide">
               {index + 1} {label}
             </TabsTrigger>
           ))}
         </TabsList>
       </Tabs>
 
+      <div className="flex flex-col gap-2">
+        <div className="flex items-center gap-2">
+          <Switch
+            id="advisor"
+            checked={advisor}
+            onCheckedChange={(checked) => {
+              setAdvisor(checked)
+              if (!checked) setAdvice(null)
+            }}
+          />
+          <Label htmlFor="advisor">启用建卡顾问</Label>
+        </div>
+        <p className="text-sm text-muted-foreground">需要的话，可以请顾问帮你起名或写背景。顾问不会改已经掷出的数字。</p>
+        {advisor ? <AdviceCard busy={advisorBusy} advice={advice} onUseName={useAdviceName} onUseBio={useAdviceBio} /> : null}
+      </div>
+
       {error ? <Notice tone="error">{error}</Notice> : null}
       {notice ? <Notice tone="ok">{notice}</Notice> : null}
-      <div className="flex items-center gap-2">
-        <Switch
-          id="advisor"
-          checked={advisor}
-          onCheckedChange={(checked) => {
-            setAdvisor(checked)
-            if (!checked) setAdvice(null)
-          }}
-        />
-        <Label htmlFor="advisor">启用建卡顾问</Label>
-      </div>
-      {advisor ? (
-        <AdviceCard busy={advisorBusy} advice={advice} onUseName={useAdviceName} onUseBio={useAdviceBio} />
-      ) : (
-        <p className="text-sm text-muted-foreground">顾问默认关闭。关闭时不请求大模型。掷骰、派生和技能提交仍只走规则接口。</p>
-      )}
 
       {step === 0 ? (
-        <Card>
-          <CardHeader className="flex-row items-center justify-between">
-            <CardTitle>八维属性</CardTitle>
-            {busy ? <span className="text-xs text-muted-foreground">正在掷骰</span> : null}
-          </CardHeader>
-          <CardContent className="flex flex-col gap-4">
-            <Field label="调查员姓名">
-              <Input value={investigatorName} onChange={(event) => setInvestigatorName(event.target.value)} />
-            </Field>
-            <CheckRow checked={luckTwice} onChange={setLuckTwice}>
-              幸运骰两次取高（15–19 岁）
-            </CheckRow>
+        <Panel title="八维属性" busyText={busy ? '正在掷骰' : ''}>
+          <Field label="调查员姓名">
+            <Input className="max-w-xs" value={investigatorName} onChange={(event) => setInvestigatorName(event.target.value)} />
+          </Field>
+          <CheckRow checked={luckTwice} onChange={setLuckTwice}>
+            幸运骰两次取高（15–19 岁）
+          </CheckRow>
+          <div className="flex flex-wrap gap-2">
+            <Button disabled={busy} onClick={() => void roll(false)}>
+              掷属性
+            </Button>
+            <Button variant="outline" disabled={busy || !rolled} onClick={() => void roll(true)}>
+              重掷
+            </Button>
+          </div>
+          {rolled ? <CharacteristicBoard rolled={rolled} /> : <p className="text-sm text-muted-foreground">还没有掷出属性。点「掷属性」开始。</p>}
+          {advisor ? (
             <div className="flex flex-wrap gap-2">
-              <Button disabled={busy} onClick={() => void roll(false)}>
-                掷属性
+              <Button variant="outline" disabled={advisorBusy} onClick={() => void ask('name')}>
+                起名候选
               </Button>
-              <Button variant="secondary" disabled={busy || !rolled} onClick={() => void roll(true)}>
-                重掷
-              </Button>
-            </div>
-            {rolled ? <CharacteristicBoard rolled={rolled} /> : <p className="text-sm text-muted-foreground">尚未掷骰。</p>}
-            {advisor ? (
-              <div className="flex flex-wrap gap-2">
-                <Button variant="secondary" disabled={advisorBusy} onClick={() => void ask('name')}>
-                  起名候选
-                </Button>
-                <Button variant="secondary" disabled={advisorBusy} onClick={() => void ask('explain', 'attributes')}>
-                  解释属性
-                </Button>
-              </div>
-            ) : null}
-            <div>
-              <Button
-                disabled={!rolled || busy}
-                onClick={() => {
-                  setStep(1)
-                  if (!derived) void derive()
-                }}
-              >
-                下一步：派生
+              <Button variant="outline" disabled={advisorBusy} onClick={() => void ask('explain', 'attributes')}>
+                解释属性
               </Button>
             </div>
-          </CardContent>
-        </Card>
+          ) : null}
+          <div>
+            <Button
+              disabled={!rolled || busy}
+              onClick={() => {
+                setStep(1)
+                if (!derived) void derive()
+              }}
+            >
+              下一步：派生
+            </Button>
+          </div>
+        </Panel>
       ) : null}
 
       {step === 1 ? (
-        <Card>
-          <CardHeader className="flex-row items-center justify-between">
-            <CardTitle>派生预览</CardTitle>
-            {busy ? <span className="text-xs text-muted-foreground">正在计算</span> : null}
-          </CardHeader>
-          <CardContent className="flex flex-col gap-4">
-            <Field label="年龄" hint="15–89。这里的年龄只影响移动，不会替你分配体能扣点。">
-              <NumberStepper label="年龄" value={age} min={15} max={89} onChange={setAge} />
-            </Field>
-            <div className="flex flex-wrap gap-2">
-              <Button disabled={busy} onClick={() => void derive()}>
-                计算派生
+        <Panel title="派生预览" busyText={busy ? '正在计算' : ''}>
+          <Field label="年龄" hint="15–89。这里的年龄只影响移动，不会替你分配体能扣点。">
+            <NumberStepper label="年龄" value={age} min={15} max={89} onChange={setAge} />
+          </Field>
+          <div className="flex flex-wrap gap-2">
+            <Button disabled={busy} onClick={() => void derive()}>
+              计算派生
+            </Button>
+            {advisor ? (
+              <Button variant="outline" disabled={advisorBusy} onClick={() => void ask('explain', 'derived')}>
+                解释派生
               </Button>
-              {advisor ? (
-                <Button variant="secondary" disabled={advisorBusy} onClick={() => void ask('explain', 'derived')}>
-                  解释派生
-                </Button>
-              ) : null}
-              <Button variant="secondary" onClick={() => setStep(0)}>
-                返回属性
-              </Button>
-            </div>
-            {derived ? <DerivedBoard derived={derived} /> : <p className="text-sm text-muted-foreground">还没有派生结果。</p>}
-            <div>
-              <Button disabled={!derived || busy} onClick={() => setStep(2)}>
-                下一步：职业与技能
-              </Button>
-            </div>
-          </CardContent>
-        </Card>
+            ) : null}
+            <Button variant="ghost" onClick={() => setStep(0)}>
+              返回属性
+            </Button>
+          </div>
+          {derived ? <DerivedBoard derived={derived} /> : <p className="text-sm text-muted-foreground">还没有派生结果。</p>}
+          <div>
+            <Button disabled={!derived || busy} onClick={() => setStep(2)}>
+              下一步：职业与技能
+            </Button>
+          </div>
+        </Panel>
       ) : null}
 
       {step === 2 ? (
-        <Card>
-          <CardHeader className="flex-row items-center justify-between">
-            <CardTitle>职业与技能</CardTitle>
-            {busy ? <span className="text-xs text-muted-foreground">正在处理</span> : null}
-          </CardHeader>
-          <CardContent className="flex flex-col gap-4">
-            <div className="grid gap-3 sm:grid-cols-2">
+        <Panel title="职业与技能" busyText={busy ? '正在读取' : ''}>
+          <div className="grid gap-6 md:grid-cols-[15rem_1fr]">
+            <div className="flex flex-col gap-3">
               <Field label="来源">
                 <Choice
                   label="来源"
@@ -389,171 +405,192 @@ export default function Create() {
               <Field label="搜索职业">
                 <Input value={query} placeholder="例如 记者" onChange={(event) => setQuery(event.target.value)} />
               </Field>
-            </div>
-            <div className="flex flex-wrap gap-2">
-              {visibleOccupations.map((item) => (
-                <Button key={item.id} type="button" size="sm" variant={occupation?.id === item.id ? 'default' : 'outline'} aria-pressed={occupation?.id === item.id} onClick={() => pickOccupation(item)}>
-                  {item.name}
-                </Button>
-              ))}
-            </div>
-            {occupations.length > 0 && visibleOccupations.length === 0 ? <p className="text-sm text-muted-foreground">没有符合的职业。</p> : null}
-            {occupation ? (
-              <div className="flex flex-col gap-4">
-                <p className="text-sm text-muted-foreground">
-                  {occupation.name} · {formulaText(occupation.formula)} · 信用 {occupation.credit[0]}–{occupation.credit[1]}
-                </p>
-                <div className="flex flex-wrap gap-2">
-                  {occupation.slots.map((token) => (
-                    <Badge key={token} variant="secondary">
-                      {slotText(token)}
-                    </Badge>
-                  ))}
-                </div>
-                {choices.length && choice ? (
-                  <Field label="本职点使用的属性">
-                    <Choice label="本职点使用的属性" value={choice} onChange={setChoice} options={choices.map((item) => ({ value: item, label: statLabel(item) }))} />
-                  </Field>
+              <div className="max-h-96 overflow-y-auto rounded-sm border border-border" role="listbox" aria-label="职业列表">
+                {!occupationsLoaded && !error ? <p className="px-3 py-3 text-sm text-muted-foreground">正在读取职业。</p> : null}
+                {occupationsLoaded && visibleOccupations.length === 0 ? (
+                  <p className="px-3 py-3 text-sm text-muted-foreground">没有符合的职业。</p>
                 ) : null}
-                <div className="grid gap-3 sm:grid-cols-2">
-                  <Pool label="本职点" spent={occSpent} budget={occBudget} />
-                  <Pool label="兴趣点" spent={interestSpent} budget={interestBudget} />
-                </div>
-                <p className="text-sm text-muted-foreground">额度按职业公式和派生兴趣点估算。提交后以引擎返回的池和技能总值为准。</p>
-                {rows.map((row) => (
-                  <div className="grid gap-3 border-t border-border pt-3 sm:grid-cols-3" key={row.id}>
-                    <Field label="技能" hint={row.hint}>
-                      {row.options && row.name ? (
-                        <Choice label="技能" value={row.name} onChange={(name) => updateRow(row.id, { name })} options={row.options.map((option) => ({ value: option, label: option }))} />
-                      ) : (
-                        <Input value={row.name} onChange={(event) => updateRow(row.id, { name: event.target.value })} />
+                {visibleOccupations.map((item) => {
+                  const picked = occupation?.id === item.id
+                  return (
+                    <button
+                      key={item.id}
+                      type="button"
+                      role="option"
+                      aria-selected={picked}
+                      onClick={() => pickOccupation(item)}
+                      className={cn(
+                        'block w-full border-b border-border/60 px-3 py-2 text-left text-sm last:border-b-0',
+                        picked ? 'bg-accent/50 text-foreground' : 'text-muted-foreground hover:bg-muted/50 hover:text-foreground',
                       )}
-                    </Field>
-                    <Field label="本职点">
-                      <NumberStepper label={`${row.name || '技能'}本职点`} value={row.occ} onChange={(occ) => updateRow(row.id, { occ })} />
-                    </Field>
-                    <Field label="兴趣点">
-                      <NumberStepper label={`${row.name || '技能'}兴趣点`} value={row.interest} onChange={(interest) => updateRow(row.id, { interest })} />
-                    </Field>
+                    >
+                      <span>{item.name}</span>
+                      <span className="ml-2 text-xs text-muted-foreground/70">{item.source === 'keeper' ? '守秘人' : item.source === 'investigator' ? '手册' : ''}</span>
+                    </button>
+                  )
+                })}
+              </div>
+            </div>
+
+            <div className="flex min-w-0 flex-col gap-4">
+              {occupation ? (
+                <>
+                  <div className="space-y-2">
+                    <h3 className="font-title text-xl font-medium tracking-wide">{occupation.name}</h3>
+                    <p className="text-sm text-muted-foreground">
+                      {formulaText(occupation.formula)} · 信用评级 {occupation.credit[0]}–{occupation.credit[1]}
+                    </p>
+                    <div className="flex flex-wrap gap-2">
+                      {occupation.slots.map((token) => (
+                        <Badge key={token} variant="outline">
+                          {slotText(token)}
+                        </Badge>
+                      ))}
+                    </div>
                   </div>
-                ))}
-                <div className="flex flex-wrap gap-2">
-                  <Button variant="secondary" onClick={() => setRows((current) => [...current, blankRow('额外技能')])}>
-                    添加一行
-                  </Button>
-                  <Button disabled={busy} onClick={() => void submitAllocation()}>
-                    提交技能分配
-                  </Button>
-                  {advisor ? (
-                    <>
-                      <Button variant="secondary" disabled={advisorBusy} onClick={() => void ask('occupation_suggest')}>
-                        职业建议
-                      </Button>
-                      <Button variant="secondary" disabled={advisorBusy} onClick={() => void ask('occupation_tips')}>
-                        本职点数思路
-                      </Button>
-                    </>
+                  {choices.length && choice ? (
+                    <Field label="本职点使用的属性">
+                      <Choice label="本职点使用的属性" value={choice} onChange={setChoice} options={choices.map((item) => ({ value: item, label: statLabel(item) }))} />
+                    </Field>
                   ) : null}
+                  <div className="grid gap-3 sm:grid-cols-2">
+                    <Pool label="本职点" spent={occSpent} budget={occBudget} />
+                    <Pool label="兴趣点" spent={interestSpent} budget={interestBudget} />
+                  </div>
+                  <p className="text-xs text-muted-foreground">额度只是按职业公式和兴趣点估的预览。确认技能分配后，以实际算出的额度和技能总值为准。</p>
+                  <div>
+                    {rows.map((row) => (
+                      <div className="grid gap-3 border-t border-border/70 py-3 sm:grid-cols-[1fr_auto_auto]" key={row.id}>
+                        <Field label="技能" hint={row.hint}>
+                          {row.options && row.name ? (
+                            <Choice label="技能" value={row.name} onChange={(name) => updateRow(row.id, { name })} options={row.options.map((option) => ({ value: option, label: option }))} />
+                          ) : (
+                            <Input value={row.name} onChange={(event) => updateRow(row.id, { name: event.target.value })} />
+                          )}
+                        </Field>
+                        <Field label="本职点">
+                          <NumberStepper label={`${row.name || '技能'}本职点`} value={row.occ} onChange={(occ) => updateRow(row.id, { occ })} />
+                        </Field>
+                        <Field label="兴趣点">
+                          <NumberStepper label={`${row.name || '技能'}兴趣点`} value={row.interest} onChange={(interest) => updateRow(row.id, { interest })} />
+                        </Field>
+                      </div>
+                    ))}
+                  </div>
+                  <div className="flex flex-wrap gap-2">
+                    <Button variant="outline" onClick={() => setRows((current) => [...current, blankRow('额外技能')])}>
+                      添加一行
+                    </Button>
+                    <Button disabled={busy} onClick={() => void submitAllocation()}>
+                      确认技能分配
+                    </Button>
+                    {advisor ? (
+                      <>
+                        <Button variant="outline" disabled={advisorBusy} onClick={() => void ask('occupation_suggest')}>
+                          职业建议
+                        </Button>
+                        <Button variant="outline" disabled={advisorBusy} onClick={() => void ask('occupation_tips')}>
+                          本职点数思路
+                        </Button>
+                      </>
+                    ) : null}
+                    <Button variant="ghost" onClick={() => setStep(1)}>
+                      返回派生
+                    </Button>
+                  </div>
+                </>
+              ) : (
+                <div className="flex flex-col items-start gap-3">
+                  <p className="text-sm text-muted-foreground">先从左边选一个职业。</p>
                   <Button variant="ghost" onClick={() => setStep(1)}>
                     返回派生
                   </Button>
                 </div>
-              </div>
-            ) : (
-              <p className="text-sm text-muted-foreground">先选择一个职业。</p>
-            )}
-          </CardContent>
-        </Card>
+              )}
+            </div>
+          </div>
+        </Panel>
       ) : null}
 
       {step === 3 && sheet ? (
-        <Card>
-          <CardHeader>
-            <CardTitle>{investigatorName.trim() || '未名调查员'}</CardTitle>
-          </CardHeader>
-          <CardContent className="flex flex-col gap-4">
-            <p className="text-sm text-muted-foreground">
-              {sheet.name} · 本职点用了 {sheet.occupation_spent}/{sheet.occupation_pool}，兴趣点用了 {sheet.interest_spent}/
-              {sheet.interest_pool}。信用评级 {sheet.credit}。浏览器里有一份临时摘要，也可以保存为本机会话。
-            </p>
-            {stats ? (
-              <div className="grid grid-cols-2 gap-2 sm:grid-cols-4">
-                {CORE.map((key) => (
-                  <div key={key} className="rounded-md border border-border px-3 py-2">
-                    <p className="text-xs text-muted-foreground">{statLabel(key)}</p>
-                    <p className="text-sm font-medium">{stats[key]}</p>
-                  </div>
-                ))}
-              </div>
-            ) : null}
-            <div className="flex flex-col gap-2">
-              {sheet.skills.map((skill) => (
-                <div className="flex items-baseline justify-between gap-3 text-sm" key={skill.label}>
-                  <span>{skill.label}</span>
-                  <strong>
-                    {skill.total}
-                    <small className="font-normal text-muted-foreground"> 半 {skill.half} / 五 {skill.fifth}</small>
-                  </strong>
-                </div>
+        <Panel title={investigatorName.trim() || '未名调查员'}>
+          <p className="text-sm text-muted-foreground">
+            {occupation?.name ?? sheet.name} · 本职点用了 {sheet.occupation_spent}/{sheet.occupation_pool}，兴趣点用了 {sheet.interest_spent}/
+            {sheet.interest_pool}。信用评级 {sheet.credit}。
+          </p>
+          {stats ? (
+            <div className="grid grid-cols-2 gap-2 sm:grid-cols-4">
+              {CORE.map((key) => (
+                <StatTile key={key} label={statLabel(key)} value={stats[key]} />
               ))}
             </div>
-            <Field label="背景或简介" hint="只是文案。保存会话时放在备注里，不改生命和技能。">
-              <Textarea value={bio} onChange={(event) => setBio(event.target.value)} />
-            </Field>
-            {advisor ? (
-              <div className="flex flex-wrap gap-2">
-                <Button variant="secondary" disabled={advisorBusy} onClick={() => void ask('backstory')}>
-                  背景草稿
-                </Button>
-                <Button variant="secondary" disabled={advisorBusy} onClick={() => void ask('polish')}>
-                  润色简介
-                </Button>
-                <Button variant="secondary" disabled={advisorBusy} onClick={() => void ask('scenario_suggest')}>
-                  剧本建议
-                </Button>
+          ) : null}
+          <div className="grid gap-x-10 md:grid-cols-2">
+            {sheet.skills.map((skill) => (
+              <div className="flex items-baseline justify-between gap-3 border-b border-border/60 py-1.5 text-sm" key={skill.label}>
+                <span>{skill.label}</span>
+                <strong className="font-medium">
+                  {skill.total}
+                  <small className="ml-1 font-normal text-muted-foreground">
+                    半 {skill.half} / 五 {skill.fifth}
+                  </small>
+                </strong>
               </div>
-            ) : null}
+            ))}
+          </div>
+          <Field label="背景或简介" hint="只是文案。写入调查记录时放进备注，不改生命和技能。">
+            <Textarea value={bio} onChange={(event) => setBio(event.target.value)} />
+          </Field>
+          {advisor ? (
             <div className="flex flex-wrap gap-2">
-              <Button variant="secondary" onClick={() => setStep(2)}>
-                返回修改
+              <Button variant="outline" disabled={advisorBusy} onClick={() => void ask('backstory')}>
+                背景草稿
               </Button>
-              <Button
-                disabled={busy || !derived || !stats}
-                onClick={() => {
-                  if (!derived || !stats) return
-                  const name = investigatorName.trim() || '未名调查员'
-                  setBusy(true)
-                  setError('')
-                  void createSession({
-                    name,
-                    notes: bio.trim() || undefined,
-                    investigator: {
-                      id: name,
-                      name,
-                      age,
-                      stats,
-                      derived,
-                      skills: sheet.skills,
-                      hp: derived.hp,
-                      max_hp: derived.hp,
-                      mp: derived.mp,
-                      san: derived.sanity,
-                    },
-                  })
-                    .then(() => setNotice('已保存为会话。回到大厅可以加载、克隆或删除。'))
-                    .catch((err: unknown) => setError(err instanceof Error ? err.message : '保存会话失败'))
-                    .finally(() => setBusy(false))
-                }}
-              >
-                保存为会话
+              <Button variant="outline" disabled={advisorBusy} onClick={() => void ask('polish')}>
+                润色简介
               </Button>
-              <Button variant="secondary" onClick={() => navigate('/game')}>
-                去跑团
+              <Button variant="outline" disabled={advisorBusy} onClick={() => void ask('scenario_suggest')}>
+                剧本建议
               </Button>
             </div>
-          </CardContent>
-        </Card>
+          ) : null}
+          <div className="flex flex-wrap gap-2">
+            <Button variant="ghost" onClick={() => setStep(2)}>
+              返回修改
+            </Button>
+            <Button disabled={busy || !derived || !stats} onClick={saveToRecords}>
+              记入调查记录
+            </Button>
+            <Button variant="outline" onClick={() => navigate('/game')}>
+              去开场
+            </Button>
+          </div>
+        </Panel>
       ) : null}
+    </div>
+  )
+}
+
+function Panel({ title, busyText, children }: { title: string; busyText?: string; children: ReactNode }) {
+  return (
+    <Card>
+      <CardContent className="flex flex-col gap-5">
+        <div className="flex items-center justify-between">
+          <h2 className="font-title text-xl font-medium tracking-wide">{title}</h2>
+          {busyText ? <span className="text-xs text-muted-foreground">{busyText}</span> : null}
+        </div>
+        {children}
+      </CardContent>
+    </Card>
+  )
+}
+
+function StatTile({ label, value, note }: { label: string; value: ReactNode; note?: string }) {
+  return (
+    <div className="rounded-sm border border-border bg-background/40 px-3 py-2.5">
+      <p className="text-xs text-muted-foreground">{label}</p>
+      <p className="font-title text-2xl font-light">{value}</p>
+      {note ? <p className="mt-0.5 text-xs text-muted-foreground">{note}</p> : null}
     </div>
   )
 }
@@ -569,23 +606,24 @@ function AdviceCard({
   onUseName: () => void
   onUseBio: () => void
 }) {
-  if (busy) return <p className="text-sm text-muted-foreground">顾问正在写</p>
-  if (!advice) return <p className="text-sm text-muted-foreground">打开顾问后，用本步按钮要一段文案。它不会改已经掷出的数字。</p>
+  if (busy) return <p className="text-sm text-muted-foreground">顾问正在写。</p>
+  if (!advice) return <p className="text-sm text-muted-foreground">用每一步下面的顾问按钮要一段文案。</p>
+  const empty = !advice.suggestion && advice.suggestions.length === 0
   return (
     <Card>
       <CardContent className="flex flex-col gap-3">
-        <p className="text-sm">{advice.suggestion}</p>
-        {advice.llm_note ? <p className="text-sm text-muted-foreground">{advice.llm_note}</p> : null}
+        {empty ? <p className="text-sm text-muted-foreground">顾问这会儿没有给出建议，可以稍后再试。</p> : null}
+        {advice.suggestion ? <p className="whitespace-pre-wrap text-sm leading-relaxed">{advice.suggestion}</p> : null}
         {advice.suggestions.length ? <p className="text-sm text-muted-foreground">{advice.suggestions.join('、')}</p> : null}
-        {advice.refs.length ? <p className="text-sm text-muted-foreground">参考：{advice.refs.map((item) => item.heading).filter(Boolean).join('、')}</p> : null}
+        {advice.refs.length ? <p className="text-xs text-muted-foreground">参考：{advice.refs.map((item) => item.heading).filter(Boolean).join('、')}</p> : null}
         <div className="flex flex-wrap gap-2">
           {advice.kind === 'name' && advice.suggestions[0] ? (
-            <Button variant="secondary" onClick={onUseName}>
+            <Button variant="outline" onClick={onUseName}>
               填入姓名
             </Button>
           ) : null}
           {advice.kind === 'backstory' || advice.kind === 'polish' ? (
-            <Button variant="secondary" onClick={onUseBio}>
+            <Button variant="outline" onClick={onUseBio}>
               填入背景
             </Button>
           ) : null}
@@ -599,20 +637,14 @@ function CharacteristicBoard({ rolled }: { rolled: CharacteristicsResult }) {
   return (
     <div className="grid grid-cols-2 gap-2 sm:grid-cols-4">
       {Object.entries(rolled.detail).map(([key, info]) => (
-        <div key={key} className="rounded-md border border-border px-3 py-2">
-          <p className="text-xs text-muted-foreground">{statLabel(key)}</p>
-          <p className="text-sm font-medium">{info.value}</p>
-          <p className="text-xs text-muted-foreground">
-            {info.dice.join(' + ')}
-            {info.flat ? ` + ${info.flat}` : ''}，×5
-          </p>
-        </div>
+        <StatTile
+          key={key}
+          label={statLabel(key)}
+          value={info.value}
+          note={`${info.dice.join(' + ')}${info.flat ? ` + ${info.flat}` : ''}，×5`}
+        />
       ))}
-      <div className="rounded-md border border-border px-3 py-2">
-        <p className="text-xs text-muted-foreground">幸运</p>
-        <p className="text-sm font-medium">{rolled.luck.value}</p>
-        <p className="text-xs text-muted-foreground">{rolled.luck.rolls.map((item) => item.value).join(' / ')}</p>
-      </div>
+      <StatTile label="幸运" value={rolled.luck.value} note={rolled.luck.rolls.map((item) => item.value).join(' / ')} />
     </div>
   )
 }
@@ -633,19 +665,12 @@ function DerivedBoard({ derived }: { derived: DerivedSheet }) {
     <div className="flex flex-col gap-3">
       <div className="grid grid-cols-2 gap-2 sm:grid-cols-4">
         {metrics.map(([label, value]) => (
-          <div key={label} className="rounded-md border border-border px-3 py-2">
-            <p className="text-xs text-muted-foreground">{label}</p>
-            <p className="text-sm font-medium">{value}</p>
-          </div>
+          <StatTile key={label} label={label} value={value} />
         ))}
       </div>
       <div className="grid grid-cols-2 gap-2 sm:grid-cols-4">
         {keys.map((key) => (
-          <div key={key} className="rounded-md border border-border px-3 py-2">
-            <p className="text-xs text-muted-foreground">{statLabel(key)}</p>
-            <p className="text-sm font-medium">半 {derived.half[key]}</p>
-            <p className="text-xs text-muted-foreground">五 {derived.fifth[key] ?? '—'}</p>
-          </div>
+          <StatTile key={key} label={statLabel(key)} value={`半 ${derived.half[key]}`} note={`五 ${derived.fifth[key] ?? '—'}`} />
         ))}
       </div>
     </div>
@@ -656,11 +681,12 @@ function Pool({ label, spent, budget }: { label: string; spent: number; budget: 
   const over = budget !== null && spent > budget
   const remain = budget === null ? '—' : String(budget - spent)
   return (
-    <div className={`rounded-md border px-3 py-2 text-sm ${over ? 'border-destructive text-destructive' : 'border-border'}`}>
+    <div className={cn('rounded-sm border px-3 py-2 text-sm', over ? 'border-destructive text-destructive' : 'border-border')}>
       <span>{label}</span>
-      <strong className="ml-2">
+      <strong className="ml-2 font-medium">
         已写 {spent} · 剩余 {remain}
       </strong>
+      {over ? <span className="ml-2 text-xs">超出额度</span> : null}
     </div>
   )
 }

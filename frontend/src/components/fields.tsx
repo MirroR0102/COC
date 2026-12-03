@@ -1,4 +1,5 @@
 import type { ReactNode } from 'react'
+import { cn } from 'cn'
 import { Button } from '@/components/ui/button'
 import { Checkbox } from '@/components/ui/checkbox'
 import { Input } from '@/components/ui/input'
@@ -6,12 +7,22 @@ import { Label } from '@/components/ui/label'
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/select'
 import { Alert, AlertDescription } from '@/components/ui/alert'
 
-export function PageIntro({ kicker, title, children }: { kicker: string; title: string; children: ReactNode }) {
+export function PageIntro({
+  kicker,
+  title,
+  children,
+  className,
+}: {
+  kicker: string
+  title: string
+  children: ReactNode
+  className?: string
+}) {
   return (
-    <header className="space-y-1">
-      <p className="text-xs text-muted-foreground">{kicker}</p>
-      <h1 className="text-2xl font-semibold">{title}</h1>
-      <p className="max-w-3xl text-sm text-muted-foreground">{children}</p>
+    <header className={cn('space-y-2', className)}>
+      <p className="text-xs tracking-[0.3em] text-primary/80">{kicker}</p>
+      <h1 className="font-title text-3xl font-light tracking-[0.08em] md:text-4xl">{title}</h1>
+      <p className="max-w-xl text-sm leading-relaxed text-muted-foreground">{children}</p>
     </header>
   )
 }
