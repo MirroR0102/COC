@@ -3,11 +3,11 @@ import { Link, useSearchParams } from 'react-router-dom'
 import { act, combatOrder, getScenario, getSession, getWeapon, listFoes, listWeapons, spawnFoe, updateSession, type ActKind, type ActPayload, type FoeSummary, type GameEvent, type GameSession, type SpawnedFoe, type TomeProgress, type WeaponRow } from '../api/client'
 import { CheckRow, Choice, Field, Notice, NumberStepper, PageIntro } from '../components/fields'
 import { INVESTIGATOR_KEY } from '../create/model'
+import { friendlyError, friendlyReason } from '../lib/friendly'
 import { Button } from '@/components/ui/button'
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card'
 import { Input } from '@/components/ui/input'
 import { Label } from '@/components/ui/label'
-import { ScrollArea } from '@/components/ui/scroll-area'
 import { Separator } from '@/components/ui/separator'
 import { Sheet, SheetContent, SheetHeader, SheetTitle, SheetTrigger } from '@/components/ui/sheet'
 import { Switch } from '@/components/ui/switch'
@@ -71,6 +71,24 @@ const KINDS: Array<{ id: Kind; label: string }> = [
   { id: 'economy', label: '经济回顾' },
   { id: 'background', label: '背景' },
   { id: 'tome_skim', label: '神话书' },
+]
+
+/** 现场：只在这一段里选的行动种类，顺序同页面标签。 */
+const LIVE_KINDS: Kind[] = ['skill', 'melee', 'maneuver', 'shot', 'first_aid', 'medicine', 'sanity', 'insight', 'talk', 'seek_cover', 'wait']
+const KIND_LABEL = Object.fromEntries(KINDS.map((item) => [item.id, item.label])) as Record<Kind, string>
+
+/** 幕间分类。经济回顾、背景、神话书会同时把行动种类设成对应值，面板按钮各自发原来的请求。 */
+type Downtime = 'growth' | 'luck' | 'habit' | 'economy' | 'background' | 'tome' | 'selfhelp' | 'cure' | 'treatment'
+const DOWNTIME: Array<{ id: Downtime; label: string }> = [
+  { id: 'growth', label: '成长与训练' },
+  { id: 'luck', label: '幸运回复' },
+  { id: 'habit', label: '习惯恐惧' },
+  { id: 'economy', label: '经济回顾' },
+  { id: 'background', label: '背景与关键连接' },
+  { id: 'tome', label: '神话书' },
+  { id: 'selfhelp', label: '自救' },
+  { id: 'cure', label: '消除恐惧或躁狂' },
+  { id: 'treatment', label: '护理疗程' },
 ]
 
 const EFFECTS = ['缴械', '击倒', '抱摔', '拖拽', '持续劣势', '撞落', '推出窗外', '吸取属性', '咬住', '挣脱咬住', '紧咬吸血']
@@ -149,6 +167,9 @@ export default function Game() {
   const [sessionName, setSessionName] = useState('')
   const [notes, setNotes] = useState('')
   const [kind, setKind] = useState<Kind>('skill')
+  const [section, setSection] = useState<'live' | 'downtime'>('live')
+  const [downtime, setDowntime] = useState<Downtime>('growth')
+  const storyEnd = useRef<HTMLDivElement | null>(null)
   const [difficulty, setDifficulty] = useState('常规')
   const [skillName, setSkillName] = useState('图书馆使用')
   const [skillValue, setSkillValue] = useState(55)
@@ -264,6 +285,9 @@ export default function Game() {
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState('')
   const [log, setLog] = useState<LogItem[]>([])
+  useEffect(() => {
+    storyEnd.current?.scrollIntoView({ block: 'nearest' })
+  }, [log])
   const [prefillNote, setPrefillNote] = useState('')
   const lock = useRef(false)
 
@@ -284,7 +308,7 @@ export default function Game() {
         if (!cancelled) applyLoaded(session)
       })
       .catch((err: unknown) => {
-        if (!cancelled) setError(err instanceof Error ? err.message : '会话读取失败')
+        if (!cancelled) setError(friendlyError(err, '这段调查记录暂时打不开，请回大厅再试一次。'))
       })
     return () => {
       cancelled = true
@@ -406,8 +430,8 @@ export default function Game() {
     setMarkValues(remembered)
     setPrefillNote(
       session.pending_roll
-        ? `已加载「${session.name}」。上次停在待掷，请重新提交同一行动，再点掷骰。`
-        : `已加载「${session.name}」。生命和技能来自会话，不是在页面上现算的。`,
+        ? `已经打开「${session.name}」。上次有一次骰还没掷，请再提交同一个行动，然后按下「掷骰」。`
+        : `已经打开「${session.name}」。`,
     )
   }
 
@@ -418,7 +442,7 @@ export default function Game() {
         if (!cancelled) setFoes(foeRows)
       })
       .catch((err: unknown) => {
-        if (!cancelled) setError(err instanceof Error ? err.message : '敌人目录载入失败')
+        if (!cancelled) setError(friendlyError(err, '对方的资料暂时读不到，请稍后再试。'))
       })
     return () => {
       cancelled = true
@@ -434,7 +458,7 @@ export default function Game() {
         setWeaponId((current) => (current !== 'keep' && !weaponRows.some((row) => row.id === current) ? 'keep' : current))
       })
       .catch((err: unknown) => {
-        if (!cancelled) setError(err instanceof Error ? err.message : '武器目录载入失败')
+        if (!cancelled) setError(friendlyError(err, '武器资料暂时读不到，请稍后再试。'))
       })
     return () => {
       cancelled = true
@@ -611,23 +635,23 @@ export default function Game() {
     try {
       await updateSession(sessionId, { underlying_insanity: checked })
     } catch (err: unknown) {
-      setError(err instanceof Error ? err.message : '潜在疯狂标记没有写回')
+      setError(friendlyError(err, '这一步没有成功，请稍后再试。'))
     }
   }
 
   async function saveNotes() {
     if (!sessionId) {
-      setError('还没有打开会话。请从大厅加载，或在建卡确认页保存。')
+      setError('还没有打开调查记录。请从大厅打开一段，或在建卡确认页点「记入调查记录」。')
       return
     }
     setBusy(true)
     setError('')
     try {
-      const saved = await updateSession(sessionId, { name: sessionName.trim() || '未名会话', notes })
+      const saved = await updateSession(sessionId, { name: sessionName.trim() || '未名调查', notes })
       setSessionName(saved.name)
-      setPrefillNote(`已保存备注。生命仍是 ${saved.investigator.hp}，这个按钮不会加血。`)
+      setPrefillNote('备注已保存。')
     } catch (err: unknown) {
-      setError(err instanceof Error ? err.message : '保存失败')
+      setError(friendlyError(err, '备注没有保存成功，请稍后再试。'))
     } finally {
       setBusy(false)
     }
@@ -792,7 +816,7 @@ export default function Game() {
     if (rollText !== '') {
       const parsed = Number(rollText)
       if (!Number.isInteger(parsed) || parsed < 1 || parsed > 100) {
-        setError('出目须为 1–100')
+        setError('点数要填 1 到 100 之间的整数。')
         return null
       }
       roll = parsed
@@ -928,7 +952,7 @@ export default function Game() {
     return body
   }
 
-  async function send(payload: ActPayload, pendingId?: string) {
+  async function send(payload: ActPayload, pendingId?: string, fallback = '这一步没有成功，请稍后再试。') {
     if (lock.current) return
     lock.current = true
     setError('')
@@ -941,17 +965,29 @@ export default function Game() {
         return [...kept, ...eventsToLog(events, payload)]
       })
     } catch (err: unknown) {
-      setError(err instanceof Error ? err.message : '行动失败')
+      setError(friendlyReason(err, fallback))
     } finally {
       lock.current = false
       setBusy(false)
     }
   }
 
+  function chooseSection(next: 'live' | 'downtime') {
+    setSection(next)
+    if (next === 'live' && !LIVE_KINDS.includes(kind)) setKind('skill')
+  }
+
+  function chooseDowntime(next: Downtime) {
+    setDowntime(next)
+    if (next === 'economy') setKind('economy')
+    if (next === 'background') setKind('background')
+    if (next === 'tome') setKind('tome_skim')
+  }
+
   function prefill() {
     const raw = sessionStorage.getItem(INVESTIGATOR_KEY)
     if (!raw) {
-      setPrefillNote('本机没有建卡摘要。')
+      setPrefillNote('还没有刚做好的角色。先去建卡，做好后在确认页点「去开场」。')
       return
     }
     try {
@@ -986,9 +1022,9 @@ export default function Game() {
       if (typeof draft.stats?.INT === 'number') setIntelligence(draft.stats.INT)
       const library = draft.sheet?.skills?.find((item) => item.name === '图书馆使用')
       if (library) setSkillValue(library.total)
-      setPrefillNote(`已带入 ${draft.name ?? '调查员'} 的摘要。技能值取引擎算过的总值，没有在这里重算。`)
+      setPrefillNote(`已经带上刚做好的角色「${draft.name ?? '调查员'}」。`)
     } catch {
-      setPrefillNote('建卡摘要无法读取。')
+      setPrefillNote('刚做好的角色读不出来，请回到建卡重新确认。')
     }
   }
 
@@ -999,73 +1035,133 @@ export default function Game() {
     ...manias.map((item) => ({ value: `mania:${item.id}`, label: `躁狂 ${item.summary || item.id}` })),
   ]
   const selectedCure = cureOptions.some((item) => item.value === cureChoice) ? cureChoice : cureOptions[0]?.value ?? ''
+  const downtimeKey: Downtime = downtime === 'treatment' && !underlying ? 'growth' : downtime
 
   return (
-    <div className="flex flex-col gap-4">
-      <PageIntro kicker="跑团" title="行动与掷骰">
-        先提交行动。若需要你的骰，页面会停住；只有按下「掷骰」才会请引擎掷 d100。叙事只用接口返回的文字。
+    <div className="flex flex-col gap-5">
+      <PageIntro kicker="跑团" title="调查现场">
+        {section === 'live'
+          ? '先说出你要做的事。需要你掷骰时，故事会停下来等你按下「掷骰」。骰点都按规则落下。'
+          : '两段故事之间，可以整理成长、幸运、背景和读过的书。'}
         <Link to="/rules" className="underline-offset-4 hover:underline"> 查规则</Link>
       </PageIntro>
-      <Card>
-        <CardHeader className="flex-row flex-wrap items-center justify-between gap-3">
-          <CardTitle>{sessionId ? sessionName || '当前会话' : '未加载会话'}</CardTitle>
-          <div className="flex flex-wrap gap-2">
-            <Button variant="secondary" disabled={!sessionId || !scenarioId || busy || waiting} onClick={() => void send({ kind: 'talk', opening: true, llm: false, session_id: sessionId ?? undefined })}>
-              读开场
-            </Button>
-            <Button variant="secondary" disabled={!sessionId || busy} onClick={() => void saveNotes()}>
-              保存备注
-            </Button>
-          </div>
-        </CardHeader>
-        <CardContent className="flex flex-col gap-3">
-        <div className="grid gap-3 sm:grid-cols-2">
-          <Field label="名称">
-            <Input aria-label="会话名称" value={sessionName} onChange={(event) => setSessionName(event.target.value)} disabled={!sessionId} />
-          </Field>
-          <Field label="备注" hint="只记文字。生命、理智和技能点不会从这里改。">
-            <Input aria-label="备注" value={notes} onChange={(event) => setNotes(event.target.value)} disabled={!sessionId} />
-          </Field>
-        </div>
-        <p className="text-sm text-muted-foreground">
-          {scenarioTitle ? `当前剧本：${scenarioTitle}。开场文字来自剧本，不代替检定。` : ''}
-          {scenarioMissing ? '会话里记录的剧本已经不在目录中。' : ''}
-          {!scenarioTitle && !scenarioMissing ? '未选择剧本，仍可直接行动。' : ''}
-          {sessionId
-            ? ' 提交行动时会带上这个会话。待掷和结算后的生命、理智由规则结果写回。'
-            : ' 从大厅加载会话后，这里会带入调查员。登录后只能打开自己的会话。'}
-        </p>
-        </CardContent>
-      </Card>
       {error ? <Notice tone="error">{error}</Notice> : null}
       {prefillNote ? <Notice tone="ok">{prefillNote}</Notice> : null}
-      <div className="grid gap-4 lg:grid-cols-2">
-        <Card>
-          <CardHeader className="flex-row items-center justify-between">
+      {sessionId ? (
+        <section aria-label="调查状态" className="flex flex-col gap-4 border-y border-border py-5">
+          <div className="flex flex-col gap-4 md:flex-row md:items-center md:justify-between">
+            <div className="min-w-0">
+              <h2 className="font-title text-2xl font-light tracking-[0.08em]">{sessionName || '未名调查'}</h2>
+              <p className="mt-1 text-sm text-muted-foreground">
+                调查员 {player.id}
+                {scenarioTitle
+                  ? ` · 剧本《${scenarioTitle}》`
+                  : scenarioMissing
+                    ? ' · 这次调查记下的剧本已经不在目录里。'
+                    : ' · 这次还没有带上剧本，仍可以直接行动。'}
+              </p>
+            </div>
+            <div className="grid grid-cols-3 gap-2">
+              <StatTile label="生命" value={`${player.hp} / ${player.max_hp}`} />
+              <StatTile label="理智" value={String(sanityNow)} />
+              <StatTile label="幸运" value={String(luck)} />
+            </div>
+            <div className="flex flex-wrap gap-2">
+              <Button variant="secondary" disabled={!scenarioId || busy || waiting} onClick={() => void send({ kind: 'talk', opening: true, llm: false, session_id: sessionId ?? undefined })}>
+                读开场
+              </Button>
+              <Button variant="secondary" disabled={busy} onClick={() => void saveNotes()}>
+                保存备注
+              </Button>
+            </div>
+          </div>
+          <details className="rounded-md border border-border px-4 py-3">
+            <summary className="cursor-pointer text-sm text-muted-foreground">名称与备注</summary>
+            <div className="mt-3 grid gap-3 sm:grid-cols-2">
+              <Field label="调查名称">
+                <Input aria-label="调查名称" value={sessionName} onChange={(event) => setSessionName(event.target.value)} />
+              </Field>
+              <Field label="备注" hint="只记文字。生命、理智和技能点不会从这里改。">
+                <Input aria-label="备注" value={notes} onChange={(event) => setNotes(event.target.value)} />
+              </Field>
+            </div>
+            <p className="mt-3 text-xs text-muted-foreground">行动会记在这段调查记录里。</p>
+          </details>
+        </section>
+      ) : (
+        <section aria-label="还没有打开调查记录" className="flex flex-col gap-3 border-y border-border py-5">
+          <h2 className="font-title text-xl font-light tracking-[0.08em]">还没有打开调查记录</h2>
+          <p className="text-sm text-muted-foreground">
+            回到大厅，从「调查记录」里打开一段继续；或者带上刚做好的调查员，直接在这里开始。没有打开记录时，也可以先试着行动。
+          </p>
+          <div className="flex flex-wrap items-center gap-3">
+            <Button variant="secondary" onClick={prefill}>
+              带上刚做好的角色
+            </Button>
+            <Button variant="outline" asChild>
+              <Link to="/">回到大厅</Link>
+            </Button>
+            <Link to="/create" className="text-sm text-muted-foreground underline-offset-4 hover:text-foreground hover:underline">
+              创建调查员
+            </Link>
+          </div>
+        </section>
+      )}
+      <div className="grid gap-5 lg:grid-cols-[1.2fr_1fr]">
+        <Card className="min-w-0 self-start">
+          <CardHeader className="flex-row items-center justify-between gap-3">
+            <CardTitle>故事</CardTitle>
+            <span className="text-xs text-muted-foreground">按发生顺序往下读</span>
+          </CardHeader>
+          <CardContent>
+            {log.length === 0 ? (
+              <p className="text-sm text-muted-foreground">还没有行动。提交之后，守秘人的叙述和掷出的点数会按顺序排在这里。</p>
+            ) : (
+              <div className="max-h-[min(40rem,72vh)] overflow-y-auto pr-3">
+                <div className="flex flex-col gap-5">
+                  {log.map((item) => (
+                    <LogCard key={item.id} item={item} busy={busy} onRoll={(pending) => void send(rollPayload(pending), pending.id)} />
+                  ))}
+                  <div ref={storyEnd} />
+                </div>
+              </div>
+            )}
+          </CardContent>
+        </Card>
+        <Card className="min-w-0 self-start">
+          <CardHeader className="flex-row items-center justify-between gap-3">
             <CardTitle>行动</CardTitle>
-            {busy ? <span className="text-xs text-muted-foreground">等待接口</span> : null}
+            {busy ? <span className="text-xs text-muted-foreground">正在处理</span> : null}
           </CardHeader>
           <CardContent className="flex flex-col gap-4">
-          <Tabs value={kind} onValueChange={(value) => setKind(value as Kind)}>
-            <TabsList className="h-auto flex-wrap">
-              {KINDS.map((item) => (
-                <TabsTrigger key={item.id} value={item.id}>
-                  {item.label}
-                </TabsTrigger>
-              ))}
-            </TabsList>
-          </Tabs>
-          {kind === 'skill' || kind === 'shot' || kind === 'maneuver' ? (
+            <Tabs value={section} onValueChange={(value) => chooseSection(value === 'downtime' ? 'downtime' : 'live')}>
+              <TabsList className="grid w-full grid-cols-2">
+                <TabsTrigger value="live">现场</TabsTrigger>
+                <TabsTrigger value="downtime">幕间</TabsTrigger>
+              </TabsList>
+            </Tabs>
+            {section === 'live' ? (
+              <>
+                <Tabs value={kind} onValueChange={(value) => setKind(value as Kind)}>
+                  <TabsList className="h-auto flex-wrap gap-1 group-data-horizontal/tabs:h-auto">
+                    {LIVE_KINDS.map((id) => (
+                      <TabsTrigger key={id} value={id}>
+                        {KIND_LABEL[id]}
+                      </TabsTrigger>
+                    ))}
+                  </TabsList>
+                </Tabs>
+                          {kind === 'skill' || kind === 'shot' || kind === 'maneuver' ? (
             <div className="grid gap-3 sm:grid-cols-2">
               <Field label="奖励骰" hint="与惩罚骰一对一抵消。通常不超过两枚。">
                 <NumberStepper label="奖励骰" value={bonusDice} max={2} onChange={setBonusDice} />
               </Field>
-              <Field label="惩罚骰" hint="体格带来的战技惩罚由服务端另计。">
+              <Field label="惩罚骰" hint="体格带来的战技惩罚按规则另计。">
                 <NumberStepper label="惩罚骰" value={penaltyDice} max={2} onChange={setPenaltyDice} />
               </Field>
             </div>
           ) : null}
-          {kind === 'skill' ? (
+                          {kind === 'skill' ? (
             <div className="grid gap-3 sm:grid-cols-2">
               <Field label="技能名" hint="成功且没有净奖励骰时，给这个技能一个成长标记。">
                 <Input value={skillName} onChange={(event) => setSkillName(event.target.value)} />
@@ -1078,12 +1174,12 @@ export default function Game() {
               </Field>
             </div>
           ) : null}
-          {kind === 'talk' ? (
+                          {kind === 'talk' ? (
             <Field label="说的话">
               <Textarea value={talk} onChange={(event) => setTalk(event.target.value)} />
             </Field>
           ) : null}
-          {kind === 'sanity' ? (
+                          {kind === 'sanity' ? (
             <div className="grid gap-3 sm:grid-cols-2">
               <Field label="当前理智">
                 <NumberStepper label="当前理智" value={sanityNow} max={99} onChange={setSanityNow} />
@@ -1102,7 +1198,7 @@ export default function Game() {
               </Field>
             </div>
           ) : null}
-          {kind === 'insight' ? (
+                          {kind === 'insight' ? (
             <div className="flex flex-col gap-3">
               <Field label="智力">
                 <NumberStepper label="智力" value={intelligence} max={99} onChange={setIntelligence} />
@@ -1112,7 +1208,7 @@ export default function Game() {
               </CheckRow>
             </div>
           ) : null}
-          {kind === 'maneuver' ? (
+                          {kind === 'maneuver' ? (
             <div className="flex flex-col gap-3">
               <div className="grid gap-3 sm:grid-cols-2">
                 <Field label="效果" hint="缴械、击倒、抱摔和拖拽不另造成伤害。咬住当回合扣 1D4。挣脱是对抗力量。新效果只在你填了对应参数时才结算坠落或吸取。">
@@ -1152,16 +1248,16 @@ export default function Game() {
               />
             </div>
           ) : null}
-          {kind === 'melee' || kind === 'shot' || kind === 'maneuver' || kind === 'first_aid' || kind === 'medicine' ? (
-            <div className="flex flex-col gap-3">
-              {kind === 'melee' ? (
+                {kind === 'melee' || kind === 'shot' || kind === 'maneuver' ? (
+                  <div className="flex flex-col gap-3">
+                                  {kind === 'melee' ? (
                 <Field label="对方回应">
                   <Choice label="对方回应" value={response} onChange={setResponse} options={['反击', '闪避', '无'].map((name) => ({ value: name, label: name }))} />
                 </Field>
               ) : null}
-              {kind === 'shot' ? (
+                                  {kind === 'shot' ? (
                 <div className="flex flex-col gap-3">
-                  <Field label="射击方式" hint="半自动按发加惩罚。全自动和短点射按组计算，第 2 组起多惩罚骰，由服务端封顶。">
+                  <Field label="射击方式" hint="半自动按发加惩罚。全自动和短点射按组计算，第 2 组起多惩罚骰，按规则封顶。">
                     <Choice
                       label="射击方式"
                       value={shotMode}
@@ -1231,173 +1327,183 @@ export default function Game() {
                   {magazine !== null ? <p className="text-sm text-muted-foreground">当前弹匣 {magazine} 发。这一轮全部结算后才会减少。命中不会自动装填。</p> : null}
                   {weapons.find((row) => row.id === weaponId)?.firearm ? (
                     <div className="flex gap-2">
-                      <Button type="button" variant="outline" disabled={busy} onClick={() => { reload('full').catch((err: unknown) => setError(err instanceof Error ? err.message : '装弹失败')) }}>装满</Button>
-                      <Button type="button" variant="outline" disabled={busy} onClick={() => { reload('one').catch((err: unknown) => setError(err instanceof Error ? err.message : '装弹失败')) }}>塞 1 发</Button>
+                      <Button type="button" variant="outline" disabled={busy} onClick={() => { reload('full').catch((err: unknown) => setError(friendlyError(err, '装弹没有成功，请稍后再试。'))) }}>装满</Button>
+                      <Button type="button" variant="outline" disabled={busy} onClick={() => { reload('one').catch((err: unknown) => setError(friendlyError(err, '装弹没有成功，请稍后再试。'))) }}>塞 1 发</Button>
                     </div>
                   ) : null}
                 </div>
               ) : null}
-              <div className="flex flex-col gap-3">
-                <Field label="时代" hint="不认识的时代在接口上是空列表。徒手带 any，每个时代都能选。">
-                  <Choice
-                    label="时代"
-                    value={weaponEra}
-                    onChange={setWeaponEra}
-                    options={[
-                      { value: 'all', label: '全部时代' },
-                      { value: '1920s', label: '1920s' },
-                      { value: 'modern', label: '现代' },
-                      { value: 'postwar', label: '二战后' },
-                    ]}
-                  />
-                </Field>
-                <Field label="装备武器" hint={weaponNote || '套用伤害和贯穿。火器不加伤害加值。默认不改已有弹匣。'}>
-                  <Choice
-                    label="装备武器"
-                    value={weaponId}
-                    onChange={(value) => {
-                      equipWeapon(value).catch((err: unknown) => setError(err instanceof Error ? err.message : '武器载入失败'))
-                    }}
-                    options={[{ value: 'keep', label: '不更换武器' }, ...weapons.map((row) => ({ value: row.id, label: row.name }))]}
-                  />
-                </Field>
-                {(weapons.find((row) => row.id === weaponId)?.damage_bands?.length ?? 0) > 1 ? (
-                  <Field label="距离档" hint="近、中、远用武器表上的伤害，不在页面上现算。">
-                    <Choice
-                      label="距离档"
-                      value={String(bandIndex)}
-                      onChange={(value) => chooseBand(Number(value))}
-                      options={(weapons.find((row) => row.id === weaponId)?.damage_bands ?? []).map((band, index) => ({
-                        value: String(index),
-                        label: `${['近', '中', '远'][index] ?? `第${index + 1}档`} · ${band}`,
-                      }))}
-                    />
-                  </Field>
+                    <Field label="时代" hint="有的时代可能暂时没有可选武器。徒手在各个时代都能选。">
+                      <Choice
+                        label="时代"
+                        value={weaponEra}
+                        onChange={setWeaponEra}
+                        options={[
+                          { value: 'all', label: '全部时代' },
+                          { value: '1920s', label: '1920s' },
+                          { value: 'modern', label: '现代' },
+                          { value: 'postwar', label: '二战后' },
+                        ]}
+                      />
+                    </Field>
+                    <Field label="装备武器" hint={weaponNote || '套用伤害和贯穿。火器不加伤害加值。默认不改已有弹匣。'}>
+                      <Choice
+                        label="装备武器"
+                        value={weaponId}
+                        onChange={(value) => {
+                          equipWeapon(value).catch((err: unknown) => setError(friendlyError(err, '武器资料暂时读不到，请稍后再试。')))
+                        }}
+                        options={[{ value: 'keep', label: '不更换武器' }, ...weapons.map((row) => ({ value: row.id, label: row.name }))]}
+                      />
+                    </Field>
+                    {(weapons.find((row) => row.id === weaponId)?.damage_bands?.length ?? 0) > 1 ? (
+                      <Field label="距离档" hint="近、中、远各用武器表上的伤害。">
+                        <Choice
+                          label="距离档"
+                          value={String(bandIndex)}
+                          onChange={(value) => chooseBand(Number(value))}
+                          options={(weapons.find((row) => row.id === weaponId)?.damage_bands ?? []).map((band, index) => ({
+                            value: String(index),
+                            label: `${['近', '中', '远'][index] ?? `第${index + 1}档`} · ${band}`,
+                          }))}
+                        />
+                      </Field>
+                    ) : null}
+                    <CheckRow checked={fillMagazine} onChange={setFillMagazine}>
+                      按武器装弹量写入弹匣
+                    </CheckRow>
+                    {encounterRound === null ? (
+                      <div className="flex flex-col gap-3 rounded-md border border-border p-3">
+                        <Field label="载入对方" hint="用平均值填对方。食尸鬼的枪械伤害会自动减半。咬住在战技里发动。">
+                          <Choice
+                            label="载入对方"
+                            value={foeId}
+                            onChange={(value) => {
+                              loadFoe(value).catch((err: unknown) => setError(friendlyError(err, '对方的资料暂时读不到，请稍后再试。')))
+                            }}
+                            options={[{ value: 'keep', label: '不更换对方' }, ...foes.map((row) => ({ value: row.id, label: row.name }))]}
+                          />
+                        </Field>
+                        <div>
+                          <Button
+                            type="button"
+                            variant="secondary"
+                            disabled={busy || waiting || !sessionId || !foeId || foeId === 'keep'}
+                            onClick={() => void send({ kind: 'encounter_start', session_id: sessionId ?? undefined, llm: false }, undefined, '这场冲突没能开始，请稍后再试。')}
+                          >
+                            开始这场冲突
+                          </Button>
+                        </div>
+                      </div>
+                    ) : null}
+                  </div>
                 ) : null}
-                <CheckRow checked={fillMagazine} onChange={setFillMagazine}>
-                  按武器装弹量写入弹匣
-                </CheckRow>
-                <Field label="载入敌人" hint="用平均值填对方。食尸鬼的枪械伤害会自动减半。咬住在战技里发动。">
-                  <Choice
-                    label="载入敌人"
-                    value={foeId}
-                    onChange={(value) => {
-                      loadFoe(value).catch((err: unknown) => setError(err instanceof Error ? err.message : '敌人载入失败'))
-                    }}
-                    options={[{ value: 'keep', label: '不载入敌人' }, ...foes.map((row) => ({ value: row.id, label: row.name }))]}
-                  />
-                </Field>
-                <Button
-                  type="button"
-                  variant="outline"
-                  onClick={() => {
-                    showOrder().catch((err: unknown) => setError(err instanceof Error ? err.message : '行动顺序失败'))
-                  }}
-                >
-                  本轮行动顺序
-                </Button>
-                {turnLine ? <p className="text-sm text-muted-foreground">{turnLine}</p> : null}
-                {encounterRound === null ? (
-                  <Button
-                    type="button"
-                    variant="outline"
-                    disabled={busy || waiting || !sessionId || !foeId || foeId === 'keep'}
-                    onClick={() => {
-                      send({ kind: 'encounter_start', session_id: sessionId ?? undefined, llm: false }).catch((err: unknown) => setError(err instanceof Error ? err.message : '开始遭遇失败'))
-                    }}
-                  >
-                    开始遭遇
-                  </Button>
-                ) : (
-                  <div className="flex flex-col gap-2 rounded-md border border-border p-3">
-                    <p className="text-sm">第 {encounterRound} 轮</p>
-                    <p className="text-sm text-muted-foreground">顺序：{encounterOrder.join(' → ') || '—'}</p>
-                    <p className="text-sm">当前行动者：{encounterActive || '—'}</p>
-                    <Button
-                      type="button"
-                      variant="outline"
-                      disabled={busy || waiting || !sessionId}
-                      onClick={() => {
-                        send({ kind: 'encounter_next', session_id: sessionId ?? undefined, llm: false }).catch((err: unknown) => setError(err instanceof Error ? err.message : '推进遭遇失败'))
-                      }}
-                    >
-                      下一行动者
-                    </Button>
-                  </div>
-                )}
-              </div>
-              <Sheet>
-                <SheetTrigger asChild>
-                  <Button type="button" variant="outline">人物：{player.id} 生命 {player.hp} · {other.id} 生命 {other.hp}</Button>
-                </SheetTrigger>
-                <SheetContent className="overflow-y-auto sm:max-w-md">
-                  <SheetHeader>
-                    <SheetTitle>参战人物</SheetTitle>
-                  </SheetHeader>
-                  <div className="flex flex-col gap-4 px-4 pb-6">
-                    <PersonFields title="你" person={player} onChange={setPlayer} />
-                    <Separator />
-                    <PersonFields title="对方" person={other} onChange={setOther} allowAuto />
-                  </div>
-                </SheetContent>
-              </Sheet>
-            </div>
-          ) : null}
-          {kind === 'seek_cover' ? (
+                          {kind === 'seek_cover' ? (
             <Field label="每轮攻击次数" hint="成功才让下一次射击半遮掩。无论成败都失去攻击机会；多于 1 次时失去这一轮全部攻击。不改生命。">
               <NumberStepper label="每轮攻击次数" value={attacksPerRound} min={1} max={6} onChange={setAttacksPerRound} />
             </Field>
           ) : null}
-          {underlying ? (
-            <div className="flex flex-col gap-3 rounded-md border border-border p-3">
-              <p className="text-sm text-muted-foreground">潜在疯狂时每月可以护理一次。百分骰、回复和损失由服务端掷。成功后再点「掷骰」做脱离用的理智检定。</p>
-              {treatmentBlocked ? <p className="text-sm text-muted-foreground">上月拒绝了治疗，这个月没有进展。点一次把这个月度过。</p> : null}
-              <Field label="护理">
-                <Choice
-                  label="护理"
-                  value={care}
-                  onChange={(value) => setCare(value === 'asylum' ? 'asylum' : 'private')}
-                  options={[
-                    { value: 'private', label: '私人护理' },
-                    { value: 'asylum', label: '收容机构' },
-                  ]}
-                />
-              </Field>
-              {care === 'asylum' ? (
-                <Field label="收容阈值" hint="默认 50。只能在 5 到 95 之间。">
-                  <NumberStepper label="收容阈值" value={asylumThreshold} min={5} max={95} onChange={setAsylumThreshold} />
-                </Field>
-              ) : null}
-              <CheckRow checked={usePsycho} onChange={setUsePsycho}>
-                用精神分析技能代替百分骰
-              </CheckRow>
-              {usePsycho ? (
-                <Field label="精神分析" hint="这是治疗方的技能值。缺出目时会先暂停。它不缩短需要几个月。">
-                  <NumberStepper label="精神分析" value={psychoSkill} max={99} onChange={setPsychoSkill} />
-                </Field>
-              ) : null}
-              <Button disabled={busy || waiting} onClick={() => void send(treatmentPayload())}>
-                进行本月疗程
-              </Button>
-            </div>
-          ) : null}
-          <SymptomPanel
-            phobias={phobias}
-            manias={manias}
-            symptomId={symptomId}
-            underlying={underlying}
-            onUnderlying={(checked) => void toggleUnderlying(checked)}
-            showTriggers={kind === 'skill' || kind === 'melee' || kind === 'shot' || kind === 'maneuver'}
-            facingPhobia={facingPhobia}
-            onFacingPhobia={setFacingPhobia}
-            fightOrFlee={fightOrFlee}
-            onFightOrFlee={setFightOrFlee}
-            facingMania={facingMania}
-            onFacingMania={setFacingMania}
-            maniaImmersed={maniaImmersed}
-            onManiaImmersed={setManiaImmersed}
-          />
-          <div className="flex flex-col gap-3 rounded-md border border-border p-3">
+                {kind === 'first_aid' || kind === 'medicine' ? (
+                  <p className="text-sm text-muted-foreground">救治的对象是对方。</p>
+                ) : null}
+                {boutActive ? (
+                  <p className="text-sm text-muted-foreground">
+                    临时疯狂发作中，本轮无法主动攻击或使用战技，还剩 {boutRounds} 轮。交谈、技能、理智、智力和治疗仍可提交；要减少轮数请选「跳过本轮」。
+                  </p>
+                ) : null}
+                <div className="flex flex-wrap items-center gap-3">
+                  <Button
+                    disabled={busy || waiting || combatLocked}
+                    onClick={() => {
+                      const payload = payloadFor(false)
+                      if (payload) void send(payload)
+                    }}
+                  >
+                    {kind === 'wait' ? '跳过本轮' : '提交行动'}
+                  </Button>
+                  {waiting ? (
+                    <p className="text-sm text-muted-foreground">
+                      <span className="lg:hidden">还有一次掷骰没完成，先按上面的「掷骰」。</span>
+                      <span className="hidden lg:inline">还有一次掷骰没完成，先按左边的「掷骰」。</span>
+                    </p>
+                  ) : null}
+                </div>
+                {encounterRound !== null ? (
+                  <section aria-label="遭遇板" className="flex flex-col gap-3 rounded-md border border-primary/40 p-4">
+                    <div className="flex flex-wrap items-baseline justify-between gap-2">
+                      <p className="font-title text-lg">这场冲突 · 第 {encounterRound} 轮</p>
+                      <p className="text-sm">现在轮到：{encounterActive || '—'}</p>
+                    </div>
+                    <p className="text-sm text-muted-foreground">行动顺序：{encounterOrder.join(' → ') || '—'}</p>
+                    <div className="grid grid-cols-2 gap-2">
+                      <StatTile
+                        label={player.id}
+                        value={`${player.hp} / ${player.max_hp}`}
+                        sub={[`护甲 ${player.armor ?? 0}`, magazine !== null ? `弹匣 ${magazine} 发` : ''].filter(Boolean).join(' · ')}
+                      />
+                      <StatTile label={other.id} value={`${other.hp} / ${other.max_hp}`} sub={`护甲 ${other.armor ?? 0}`} />
+                    </div>
+                    <div className="flex flex-wrap gap-2">
+                      <Button
+                        type="button"
+                        variant="outline"
+                        disabled={busy || waiting || !sessionId}
+                        onClick={() => void send({ kind: 'encounter_next', session_id: sessionId ?? undefined, llm: false }, undefined, '没能轮到下一位，请稍后再试。')}
+                      >
+                        下一行动者
+                      </Button>
+                      <Button
+                        type="button"
+                        variant="outline"
+                        onClick={() => {
+                          showOrder().catch((err: unknown) => setError(friendlyError(err, '行动顺序暂时读不到，请稍后再试。')))
+                        }}
+                      >
+                        本轮行动顺序
+                      </Button>
+                      <Sheet>
+                        <SheetTrigger asChild>
+                          <Button type="button" variant="outline">
+                            参战人物
+                          </Button>
+                        </SheetTrigger>
+                        <SheetContent className="overflow-y-auto sm:max-w-md">
+                          <SheetHeader>
+                            <SheetTitle>参战人物</SheetTitle>
+                          </SheetHeader>
+                          <div className="flex flex-col gap-4 px-4 pb-6">
+                            <PersonFields title="你" person={player} onChange={setPlayer} />
+                            <Separator />
+                            <PersonFields title="对方" person={other} onChange={setOther} allowAuto />
+                          </div>
+                        </SheetContent>
+                      </Sheet>
+                    </div>
+                    {turnLine ? <p className="text-sm text-muted-foreground">{turnLine}</p> : null}
+                    <StatusBoard board={board} />
+                  </section>
+                ) : null}
+              </>
+            ) : (
+              <>
+                {waiting ? (
+                  <p className="text-sm text-muted-foreground">
+                    <span className="lg:hidden">还有一次掷骰没完成，先按上面的「掷骰」。</span>
+                    <span className="hidden lg:inline">还有一次掷骰没完成，先按左边的「掷骰」。</span>
+                  </p>
+                ) : null}
+                <Tabs value={downtimeKey} onValueChange={(value) => chooseDowntime(value as Downtime)}>
+                  <TabsList className="h-auto flex-wrap gap-1 group-data-horizontal/tabs:h-auto">
+                    {DOWNTIME.filter((item) => item.id !== 'treatment' || underlying).map((item) => (
+                      <TabsTrigger key={item.id} value={item.id}>
+                        {item.label}
+                      </TabsTrigger>
+                    ))}
+                  </TabsList>
+                </Tabs>
+                {downtimeKey === 'growth' ? (
+                  <>
+                              <div className="flex flex-col gap-3 rounded-md border border-border p-3">
             <p className="text-sm text-muted-foreground">成长标记。同一技能只留一个。幕间时每个标记掷一次百分骰。</p>
             {marks.length === 0 ? <p className="text-sm">还没有标记。</p> : (
               <ul className="text-sm">
@@ -1410,16 +1516,33 @@ export default function Game() {
               幕间成长
             </Button>
           </div>
-          <div className="flex flex-col gap-3 rounded-md border border-border p-3">
-            <p className="text-sm text-muted-foreground">每次聚会之后可以做一次幸运回复。出目大于当前幸运时，服务端加 1D10，不超过 99。这里不花费幸运。</p>
+                              <div className="flex flex-col gap-3 rounded-md border border-border p-3">
+            <p className="text-sm text-muted-foreground">声明已经练了大约四个月。只对这一项做一次成长检定。成功按规则加 1D10，可以超过 100，不另加理智。神话和信用评级不能训练。</p>
+            <Field label="训练技能">
+              <Input aria-label="训练技能" value={trainName} onChange={(event) => setTrainName(event.target.value)} />
+            </Field>
+            <Field label="当前技能值">
+              <NumberStepper label="当前技能值" value={trainValue} max={200} onChange={setTrainValue} />
+            </Field>
+            <Button disabled={busy || waiting || trainName.trim() === ''} onClick={() => void send(trainingPayload())}>
+              四月训练
+            </Button>
+          </div>
+                  </>
+                ) : null}
+                {downtimeKey === 'luck' ? (
+                  <>          <div className="flex flex-col gap-3 rounded-md border border-border p-3">
+            <p className="text-sm text-muted-foreground">每次聚会之后可以做一次幸运回复。出目大于当前幸运时，按规则加 1D10，不超过 99。这里不花费幸运。</p>
             <Field label="当前幸运">
               <NumberStepper label="当前幸运" value={luck} max={99} onChange={setLuck} />
             </Field>
             <Button disabled={busy || waiting} onClick={() => void send(luckPayload())}>
               幸运回复
             </Button>
-          </div>
-          <div className="flex flex-col gap-3 rounded-md border border-border p-3">
+          </div></>
+                ) : null}
+                {downtimeKey === 'habit' ? (
+                  <>          <div className="flex flex-col gap-3 rounded-md border border-border p-3">
             <p className="text-sm text-muted-foreground">习惯恐惧按存在记账。累计达到上限后再遭遇不再扣理智。幕间每种各减 1。理智检定里填了存在名字才会记入。</p>
             {habitFear.length === 0 ? <p className="text-sm">还没有习惯恐惧账本。</p> : (
               <ul className="text-sm">
@@ -1431,21 +1554,11 @@ export default function Game() {
             <Button disabled={busy || waiting || habitFear.length === 0} onClick={() => void send(habitPayload())}>
               习惯恐惧消退
             </Button>
-          </div>
-          <div className="flex flex-col gap-3 rounded-md border border-border p-3">
-            <p className="text-sm text-muted-foreground">声明已经练了大约四个月。只对这一项做一次成长检定。成功由服务端加 1D10，可以超过 100，不另加理智。神话和信用评级不能训练。</p>
-            <Field label="训练技能">
-              <Input aria-label="训练技能" value={trainName} onChange={(event) => setTrainName(event.target.value)} />
-            </Field>
-            <Field label="当前技能值">
-              <NumberStepper label="当前技能值" value={trainValue} max={200} onChange={setTrainValue} />
-            </Field>
-            <Button disabled={busy || waiting || trainName.trim() === ''} onClick={() => void send(trainingPayload())}>
-              四月训练
-            </Button>
-          </div>
-          <div className="flex flex-col gap-3 rounded-md border border-border p-3">
-            <p className="text-sm text-muted-foreground">幕间经济回顾。结果由守秘人选定，骰点在服务端，这里没有待掷。现金按结算后的信用评级加入余额。不逐笔记日常开销。</p>
+          </div></>
+                ) : null}
+                {downtimeKey === 'economy' ? (
+                  <>          <div className="flex flex-col gap-3 rounded-md border border-border p-3">
+            <p className="text-sm text-muted-foreground">幕间经济回顾。结果由守秘人选定，骰点按规则落下，这里没有待掷。现金按结算后的信用评级加入余额。不逐笔记日常开销。</p>
             <p className="text-sm">
               信用评级 {creditRating}。现金 {cashHeld.trim() === '' ? '尚未入账' : cashHeld}。其他资产 {assetsHeld.trim() === '' ? '尚未入账' : assetsHeld}。
               {spendingLevel === null ? '' : ` 消费水平 ${spendingLevel}。`}
@@ -1480,7 +1593,7 @@ export default function Game() {
               />
             </Field>
             {sessionId ? (
-              <p className="text-sm text-muted-foreground">已加载会话时，以角色卡上的信用评级、现金和其他资产为准。</p>
+              <p className="text-sm text-muted-foreground">已打开调查记录时，以角色卡上的信用评级、现金和其他资产为准。</p>
             ) : (
               <>
                 <Field label="信用评级">
@@ -1521,8 +1634,10 @@ export default function Game() {
             >
               经济回顾
             </Button>
-          </div>
-          <div className="flex flex-col gap-3 rounded-md border border-border p-3">
+          </div></>
+                ) : null}
+                {downtimeKey === 'background' ? (
+                  <>          <div className="flex flex-col gap-3 rounded-md border border-border p-3">
             <p className="text-sm text-muted-foreground">幕间可以增改自己的背景。伤口、恐惧、神话书和守秘人写下的条目不能在这里改。恐惧和躁狂仍要走精神分析消除。</p>
             <p className="text-sm">关键连接：{keyConnection.trim() ? keyConnection : '还没有'}</p>
             <Field label="查看">
@@ -1577,9 +1692,11 @@ export default function Game() {
                 清空关键连接
               </Button>
             </div>
-          </div>
-          <div className="flex flex-col gap-3 rounded-md border border-border p-3">
-            <p className="text-sm text-muted-foreground">神话书先泛读，再精读，也可以学泛读提示过的法术。泛读要过语言检定，缺出目就停在「掷骰」。精读没有玩家骰。学法术是困难智力。相信者的理智损失由服务端掷。这里不施法。</p>
+          </div></>
+                ) : null}
+                {downtimeKey === 'tome' ? (
+                  <>          <div className="flex flex-col gap-3 rounded-md border border-border p-3">
+            <p className="text-sm text-muted-foreground">神话书先泛读，再精读，也可以学泛读提示过的法术。泛读要过语言检定，缺出目就停在「掷骰」。精读没有玩家骰。学法术是困难智力。相信者的理智损失按规则掷。这里不施法。</p>
             <p className="text-sm">
               克苏鲁神话 {mythosNow}。理智 {sanityNow}。最大理智 {sanMaxNow}。
               已学法术：{heldSpells.length ? heldSpells.join('、') : '还没有'}。
@@ -1588,12 +1705,12 @@ export default function Game() {
             <Field label="书">
               <Choice label="书" value={tomeChoice} onChange={setTomeChoice} options={TOME_CHOICES} />
             </Field>
-            {tomeChoice === 'ibon_en_incomplete' ? <p className="text-sm">样例：英语残本，泛读 +3，精读 +8，神话等级 33，32 周。法术提示：时空门创建术、刀具附魔术。</p> : null}
-            {tomeChoice === 'azathoth_and_others' ? <p className="text-sm">短测样例：英语，泛读 +1，精读 +3，神话等级 12，1 周。没有法术提示。</p> : null}
+            {tomeChoice === 'ibon_en_incomplete' ? <p className="text-sm">这本书：英语残本，泛读 +3，精读 +8，神话等级 33，32 周。法术提示：时空门创建术、刀具附魔术。</p> : null}
+            {tomeChoice === 'azathoth_and_others' ? <p className="text-sm">这本书：英语，泛读 +1，精读 +3，神话等级 12，1 周。没有法术提示。</p> : null}
             {tomeChoice === 'custom' ? (
               <>
-                <Field label="书号">
-                  <Input aria-label="书号" value={customTomeId} onChange={(event) => setCustomTomeId(event.target.value)} />
+                <Field label="这本书的记号">
+                  <Input aria-label="这本书的记号" value={customTomeId} onChange={(event) => setCustomTomeId(event.target.value)} />
                 </Field>
                 <Field label="书名">
                   <Input aria-label="书名" value={customTitle} onChange={(event) => setCustomTitle(event.target.value)} />
@@ -1621,7 +1738,7 @@ export default function Game() {
                 </Field>
               </>
             ) : null}
-            {sessionId ? <p className="text-sm text-muted-foreground">已加载会话时，以角色卡上的神话、理智、语言技能和书的进度为准。</p> : null}
+            {sessionId ? <p className="text-sm text-muted-foreground">已打开调查记录时，以角色卡上的神话、理智、语言技能和书的进度为准。</p> : null}
             <Field label="语言技能">
               <NumberStepper label="语言技能" value={languageValue} max={200} onChange={setLanguageValue} />
             </Field>
@@ -1637,8 +1754,8 @@ export default function Game() {
                 ]}
               />
             </Field>
-            <Field label="语言或智力出目" hint="留空则泛读和学法术会停在掷骰。精读不用这个出目。">
-              <Input aria-label="语言或智力出目" value={tomeRoll} onChange={(event) => setTomeRoll(event.target.value)} />
+            <Field label="已经掷出的语言或智力点数（可不填）" hint="不填的话，泛读和学法术会停下来等你按「掷骰」。精读不用填。">
+              <Input aria-label="已经掷出的语言或智力点数" value={tomeRoll} onChange={(event) => setTomeRoll(event.target.value)} />
             </Field>
             <Field label="法术名">
               <Input aria-label="法术名" value={spellName} onChange={(event) => setSpellName(event.target.value)} />
@@ -1660,9 +1777,11 @@ export default function Game() {
                 学法术
               </Button>
             </div>
-          </div>
-          <div className="flex flex-col gap-3 rounded-md border border-border p-3">
-            <p className="text-sm text-muted-foreground">自救选一条背景当支柱。先做理智检定。失败失去 1 点，成功由服务端加 1D6。恐惧、躁狂、创伤和神话不能当支柱。</p>
+          </div></>
+                ) : null}
+                {downtimeKey === 'selfhelp' ? (
+                  <>          <div className="flex flex-col gap-3 rounded-md border border-border p-3">
+            <p className="text-sm text-muted-foreground">自救选一条背景当支柱。先做理智检定。失败失去 1 点，成功按规则加 1D6。恐惧、躁狂、创伤和神话不能当支柱。</p>
             <Field label="心理支柱">
               <Input aria-label="心理支柱" value={anchor} onChange={(event) => setAnchor(event.target.value)} />
             </Field>
@@ -1694,8 +1813,10 @@ export default function Game() {
             <Button disabled={busy || waiting || anchor.trim() === ''} onClick={() => void send(selfHelpPayload())}>
               自救
             </Button>
-          </div>
-          <div className="flex flex-col gap-3 rounded-md border border-border p-3">
+          </div></>
+                ) : null}
+                {downtimeKey === 'cure' ? (
+                  <>          <div className="flex flex-col gap-3 rounded-md border border-border p-3">
             <p className="text-sm text-muted-foreground">消除一条恐惧或躁狂。先做精神分析，通过后再做理智检定。两次都通过才删掉这一条，不加 1D3。这不是每月护理疗程。</p>
             {cureOptions.length === 0 ? <p className="text-sm">还没有恐惧或躁狂条目。</p> : (
               <Field label="要消除的条目">
@@ -1706,39 +1827,77 @@ export default function Game() {
             <Button disabled={busy || waiting || !selectedCure.includes(':')} onClick={() => void send(curePayload())}>
               本月尝试消除
             </Button>
-          </div>
-          <div className="flex items-center gap-2">
-            <Switch id="llm-narration" checked={llm} onCheckedChange={setLlm} />
-            <Label htmlFor="llm-narration">调用模型改写叙事（默认关闭）</Label>
-          </div>
-          {boutActive ? (
-            <p className="text-sm text-muted-foreground">临时疯狂发作中，本轮无法主动攻击或使用战技。还剩 {boutRounds} 轮。交谈、技能、理智、智力和治疗仍可提交；要减少轮数请选「跳过本轮」。</p>
-          ) : null}
-          <div className="flex flex-wrap gap-2">
-            <Button disabled={busy || waiting || combatLocked} onClick={() => { const payload = payloadFor(false); if (payload) void send(payload) }}>
-              {kind === 'wait' ? '跳过本轮' : '提交行动'}
-            </Button>
-            <Button variant="secondary" onClick={prefill}>
-              从建卡带入
-            </Button>
-          </div>
-          {waiting ? <p className="text-sm text-muted-foreground">还有一次掷骰没完成，先处理记录里的按钮。</p> : null}
-          <StatusBoard board={board} />
-          </CardContent>
-        </Card>
-        <Card>
-          <CardHeader>
-            <CardTitle>记录</CardTitle>
-          </CardHeader>
-          <CardContent>
-          {log.length === 0 ? <p className="text-sm text-muted-foreground">还没有行动。提交之后，叙事、出目和生命体征会按时间排在这里。</p> : null}
-          <ScrollArea className="h-[32rem] pr-3">
-            <div className="flex flex-col gap-3">
-              {log.map((item) => (
-                <LogCard key={item.id} item={item} busy={busy} onRoll={(pending) => void send(rollPayload(pending), pending.id)} />
-              ))}
+          </div></>
+                ) : null}
+                {downtimeKey === 'treatment' ? (
+                  <>          {underlying ? (
+            <div className="flex flex-col gap-3 rounded-md border border-border p-3">
+              <p className="text-sm text-muted-foreground">潜在疯狂时每月可以护理一次。百分骰、回复和损失按规则掷。成功后再点「掷骰」做脱离用的理智检定。</p>
+              {treatmentBlocked ? <p className="text-sm text-muted-foreground">上月拒绝了治疗，这个月没有进展。点一次把这个月度过。</p> : null}
+              <Field label="护理">
+                <Choice
+                  label="护理"
+                  value={care}
+                  onChange={(value) => setCare(value === 'asylum' ? 'asylum' : 'private')}
+                  options={[
+                    { value: 'private', label: '私人护理' },
+                    { value: 'asylum', label: '收容机构' },
+                  ]}
+                />
+              </Field>
+              {care === 'asylum' ? (
+                <Field label="收容阈值" hint="默认 50。只能在 5 到 95 之间。">
+                  <NumberStepper label="收容阈值" value={asylumThreshold} min={5} max={95} onChange={setAsylumThreshold} />
+                </Field>
+              ) : null}
+              <CheckRow checked={usePsycho} onChange={setUsePsycho}>
+                用精神分析技能代替百分骰
+              </CheckRow>
+              {usePsycho ? (
+                <Field label="精神分析" hint="这是治疗方的技能值。缺出目时会先暂停。它不缩短需要几个月。">
+                  <NumberStepper label="精神分析" value={psychoSkill} max={99} onChange={setPsychoSkill} />
+                </Field>
+              ) : null}
+              <Button disabled={busy || waiting} onClick={() => void send(treatmentPayload())}>
+                进行本月疗程
+              </Button>
             </div>
-          </ScrollArea>
+          ) : null}</>
+                ) : null}
+              </>
+            )}
+            <details className="rounded-md border border-border p-3">
+              <summary className="cursor-pointer text-sm text-muted-foreground">更多</summary>
+              <div className="mt-4 flex flex-col gap-4">
+                <div className="flex items-center gap-2">
+                  <Switch id="llm-narration" checked={llm} onCheckedChange={setLlm} />
+                  <Label htmlFor="llm-narration">请守秘人把叙述写得更生动（默认关闭）</Label>
+                </div>
+                          <SymptomPanel
+            phobias={phobias}
+            manias={manias}
+            symptomId={symptomId}
+            underlying={underlying}
+            onUnderlying={(checked) => void toggleUnderlying(checked)}
+            showTriggers={kind === 'skill' || kind === 'melee' || kind === 'shot' || kind === 'maneuver'}
+            facingPhobia={facingPhobia}
+            onFacingPhobia={setFacingPhobia}
+            fightOrFlee={fightOrFlee}
+            onFightOrFlee={setFightOrFlee}
+            facingMania={facingMania}
+            onFacingMania={setFacingMania}
+            maniaImmersed={maniaImmersed}
+            onManiaImmersed={setManiaImmersed}
+          />
+                {sessionId ? (
+                  <div>
+                    <Button variant="outline" onClick={prefill}>
+                      带上刚做好的角色
+                    </Button>
+                  </div>
+                ) : null}
+              </div>
+            </details>
           </CardContent>
         </Card>
       </div>
@@ -1885,7 +2044,7 @@ function economyLine(data: Record<string, unknown>): string | null {
   const band = typeof data.living_standard === 'string' && data.living_standard ? data.living_standard : ''
   const spend = typeof data.spending_level === 'number' ? `消费水平 ${data.spending_level}` : ''
   const assets = typeof data.assets === 'number' ? `其他资产 ${data.assets}` : ''
-  const rolls = Array.isArray(data.economy_rolls) && data.economy_rolls.length ? `服务端骰 ${data.economy_rolls.join('、')}` : ''
+  const rolls = Array.isArray(data.economy_rolls) && data.economy_rolls.length ? `掷出 ${data.economy_rolls.join('、')}` : ''
   return [`信用评级 ${data.credit}（${sign}）`, `现金 ${data.cash}`, assets, spend, band, rolls].filter(Boolean).join(' · ')
 }
 
@@ -1955,6 +2114,103 @@ function ManeuverNote({ data }: { data: unknown }) {
   )
 }
 
+function StatTile({ label, value, sub }: { label: string; value: string; sub?: string }) {
+  return (
+    <div className="flex min-w-[5.25rem] flex-col gap-0.5 rounded-md border border-border bg-background/40 px-3 py-2">
+      <span className="text-[0.7rem] tracking-[0.2em] text-muted-foreground">{label}</span>
+      <span className="font-title text-xl font-light tabular-nums">{value}</span>
+      {sub ? <span className="text-xs text-muted-foreground">{sub}</span> : null}
+    </div>
+  )
+}
+
+function rollLine(data: Record<string, unknown>): string {
+  const level = data.level
+  if (data.kind === '幕间成长' || data.kind === '训练') {
+    return `${String(data.skill ?? '技能')} ${String(data.roll ?? '')}${data.improved ? ` · +${String(data.gain)} → ${String(data.total)}` : ' · 没有成长'}`
+  }
+  if (data.kind === '幸运回复') {
+    return `幸运回复 ${String(data.roll ?? '')}${data.improved && typeof data.luck_delta === 'number' && data.luck_delta > 0 ? ` · +${data.luck_delta} → ${String(data.luck ?? '')}` : ' · 没有回复'}`
+  }
+  return `${String(data.kind ?? '检定')} ${String(data.roll ?? '')}${typeof data.check_index === 'number' ? ` · 第 ${data.check_index} 组` : ''}${typeof data.target_id === 'string' && data.target_id ? ` · ${data.target_id}` : ''}${typeof data.shot_index === 'number' ? ` · 第 ${data.shot_index + 1} 发` : ''}${typeof level === 'string' ? ` · ${level}` : ' · 等级尚未结算'}${typeof data.hits === 'number' ? ` · 命中 ${data.hits}` : ''}`
+}
+
+function vitalsFacts(data: Record<string, unknown>): string[] {
+  const facts: string[] = []
+  const people = Array.isArray(data.people) ? data.people : []
+  for (const person of people) {
+    const row = person as Record<string, unknown>
+    facts.push(`${String(row.id ?? '角色')} 生命 ${String(row.hp ?? '—')}${row.dying ? ' · 濒死' : ''}${row.unconscious ? ' · 昏迷' : ''}${row.dead ? ' · 死亡' : ''}${statusBits(row)}`)
+  }
+  if (typeof data.san === 'number') facts.push(`理智 ${data.san}`)
+  if (typeof data.san_max === 'number') facts.push(`最大理智 ${data.san_max}`)
+  if (typeof data.mythos === 'number') facts.push(`克苏鲁神话 ${data.mythos}`)
+  if (Array.isArray(data.spells)) facts.push(`已学法术 ${data.spells.length ? data.spells.map((name) => String(name)).join('、') : '还没有'}`)
+  if (typeof data.weeks === 'number') facts.push(`这一段 ${data.weeks} 周`)
+  if (typeof data.luck === 'number') facts.push(`幸运 ${data.luck}${typeof data.luck_delta === 'number' && data.luck_delta > 0 ? ` · +${data.luck_delta}` : ''}`)
+  facts.push(...habitLines(data))
+  const training = trainingLine(data)
+  if (training) facts.push(training)
+  const economy = economyLine(data)
+  if (economy) facts.push(economy)
+  if (typeof data.skill_mark === 'string') facts.push(`成长标记 ${data.skill_mark}`)
+  facts.push(...developmentLines(data))
+  if (typeof data.san_delta === 'number' && data.san_delta > 0) facts.push(`理智 +${data.san_delta}`)
+  if (typeof data.loss === 'number') facts.push(`本次损失 ${data.loss}`)
+  if (typeof data.damage === 'number') facts.push(`伤害 ${data.damage}`)
+  if (typeof data.raw_damage === 'number' && typeof data.after_half === 'number') facts.push(`掷出 ${data.raw_damage} · 减半后 ${data.after_half}`)
+  if (typeof data.note === 'string' && data.note) facts.push(data.note)
+  if (typeof data.magazine_left === 'number') facts.push(`弹匣剩余 ${data.magazine_left}${typeof data.ammo_spent === 'number' ? ` · 本轮耗弹 ${data.ammo_spent}` : ''}`)
+  if (typeof data.wasted_ammo === 'number') facts.push(`换目标浪费 ${data.wasted_ammo}`)
+  if (data.key_connection_lost) facts.push('关键连接断了。')
+  if (typeof data.key_connection === 'string' && data.key_connection) facts.push(`关键连接 ${data.key_connection}`)
+  if (typeof data.background_note === 'string' && data.background_note) facts.push(data.background_note)
+  if (data.lose_next_attack) {
+    facts.push(`${data.cover_penalty_on_shooter ? '找到掩体，下一次射击可半遮掩。' : '没有找到掩体。'}失去 ${String(data.attacks_lost ?? 1)} 次攻击机会。`)
+  }
+  if (data.malfunctioned) {
+    const faultName =
+      data.fault_kind === 'jam' || data.fault_kind === '卡壳'
+        ? '卡壳'
+        : data.fault_kind === 'dud' || data.fault_kind === '哑弹'
+          ? '哑弹'
+          : data.fault_kind
+            ? String(data.fault_kind)
+            : ''
+    const fault = faultName ? ` · ${faultName}` : ''
+    const jam = typeof data.jam_rounds === 'number' && data.jam_rounds > 0 ? ` · 卡壳 ${data.jam_rounds} 轮` : ''
+    facts.push(`故障停火${fault}${jam}`)
+  }
+  if (data.truncated && typeof data.reason === 'string') facts.push(data.reason)
+  return facts
+}
+
+function pendingTitle(item: Extract<LogItem, { type: 'pending' }>): string {
+  const data = item.data
+  if (data.goal === 'remove_symptom' && data.phase === 'symptom_san') return '消除症状：再做理智检定，通过才删掉这一条'
+  if (data.goal === 'remove_symptom') return '消除症状：精神分析'
+  if (data.phase === 'recovery') return `疗程已回复到理智 ${String(data.san ?? data.value)}，再做理智检定`
+  if (data.phase === 'psychoanalysis') return '精神分析'
+  if (data.kind === '幕间成长') return `幕间成长${growthNames(data)}`
+  if (data.kind === '训练') return `训练${typeof data.skill === 'string' ? ` ${data.skill}` : ''}`
+  if (item.payload.kind === 'skill' && item.payload.skill_label) return item.payload.skill_label
+  return String(data.kind ?? '检定')
+}
+
+function pendingDetail(data: Record<string, unknown>): string {
+  const parts: string[] = []
+  if (typeof data.shot_index === 'number') parts.push(`第 ${data.shot_index + 1} 发`)
+  if (typeof data.check_index === 'number') parts.push(`第 ${data.check_index} 组`)
+  if (typeof data.bullets === 'number') parts.push(`${data.bullets} 发`)
+  if (data.phase !== 'recovery' && data.value !== undefined) parts.push(`目标值 ${String(data.value)}`)
+  if (typeof data.difficulty === 'string') parts.push(data.difficulty)
+  const dice = diceNote(data)
+  if (dice) parts.push(dice)
+  const symptom = symptomNote(data)
+  if (symptom) parts.push(symptom)
+  return parts.join(' · ')
+}
+
 function LogCard({
   item,
   busy,
@@ -1966,109 +2222,49 @@ function LogCard({
 }) {
   if (item.type === 'narration') {
     return (
-      <article className="space-y-1 rounded-md border border-border p-3 text-sm">
-        <header>守秘人</header>
-        <p>{item.text}</p>
+      <article className="border-l border-primary/50 pl-4">
+        <p className="text-[0.7rem] tracking-[0.3em] text-primary/80">守秘人</p>
+        <p className="font-title mt-1 whitespace-pre-line text-base leading-8">{item.text}</p>
         <RuleRefs refs={item.refs} />
       </article>
     )
   }
   if (item.type === 'roll') {
-    const level = item.data.level
+    const note = [diceNote(item.data), symptomNote(item.data)].filter(Boolean).join(' · ')
     return (
-      <article className="space-y-1 rounded-md border border-border bg-muted/40 p-3 text-sm">
-        <header>出目</header>
-        <p>
-          {item.data.kind === '幕间成长' || item.data.kind === '训练'
-            ? `${String(item.data.skill ?? '技能')} ${String(item.data.roll ?? '')}${item.data.improved ? ` · +${String(item.data.gain)} → ${String(item.data.total)}` : ' · 没有成长'}`
-            : item.data.kind === '幸运回复'
-              ? `幸运回复 ${String(item.data.roll ?? '')}${item.data.improved && typeof item.data.luck_delta === 'number' && item.data.luck_delta > 0 ? ` · +${item.data.luck_delta} → ${String(item.data.luck ?? '')}` : ' · 没有回复'}`
-            : `${String(item.data.kind ?? '检定')} ${String(item.data.roll ?? '')}${typeof item.data.check_index === 'number' ? ` · 第 ${item.data.check_index} 组` : ''}${typeof item.data.target_id === 'string' && item.data.target_id ? ` · ${item.data.target_id}` : ''}${typeof item.data.shot_index === 'number' ? ` · 第 ${item.data.shot_index + 1} 发` : ''}${typeof level === 'string' ? ` · ${level}` : ' · 等级尚未结算'}${typeof item.data.hits === 'number' ? ` · 命中 ${item.data.hits}` : ''}`}
-        </p>
-        {diceNote(item.data) ? <p>{diceNote(item.data)}</p> : null}
-        {symptomNote(item.data) ? <p>{symptomNote(item.data)}</p> : null}
-      </article>
+      <div className="pl-4">
+        <p className="font-title text-base tabular-nums">{rollLine(item.data)}</p>
+        {note ? <p className="text-xs text-muted-foreground">{note}</p> : null}
+      </div>
     )
   }
   if (item.type === 'vitals') {
-    const people = Array.isArray(item.data.people) ? item.data.people : []
     return (
-      <article className="space-y-1 rounded-md border border-border p-3 text-sm">
-        <header>体征</header>
-        {people.map((person, index) => {
-          const row = person as Record<string, unknown>
-          return (
-            <p key={`${String(row.id)}-${index}`}>
-              {String(row.id ?? '角色')} 生命 {String(row.hp ?? '—')}
-              {row.dying ? ' · 濒死' : ''}
-              {row.unconscious ? ' · 昏迷' : ''}
-              {row.dead ? ' · 死亡' : ''}
-              {statusBits(row)}
-            </p>
-          )
-        })}
-        {typeof item.data.san === 'number' ? <p>理智 {item.data.san}</p> : null}
-        {typeof item.data.san_max === 'number' ? <p>最大理智 {item.data.san_max}</p> : null}
-        {typeof item.data.mythos === 'number' ? <p>克苏鲁神话 {item.data.mythos}</p> : null}
-        {Array.isArray(item.data.spells) ? <p>已学法术 {item.data.spells.length ? item.data.spells.map((name) => String(name)).join('、') : '还没有'}</p> : null}
-        {typeof item.data.weeks === 'number' ? <p>这一段 {item.data.weeks} 周</p> : null}
-        {typeof item.data.luck === 'number' ? <p>幸运 {item.data.luck}{typeof item.data.luck_delta === 'number' && item.data.luck_delta > 0 ? ` · +${item.data.luck_delta}` : ''}</p> : null}
-        {habitLines(item.data).map((line) => <p key={line}>{line}</p>)}
-        {trainingLine(item.data) ? <p>{trainingLine(item.data)}</p> : null}
-        {economyLine(item.data) ? <p>{economyLine(item.data)}</p> : null}
-        {typeof item.data.skill_mark === 'string' ? <p>成长标记 {item.data.skill_mark}</p> : null}
-        {developmentLines(item.data).map((line) => <p key={line}>{line}</p>)}
-        {typeof item.data.san_delta === 'number' && item.data.san_delta > 0 ? <p>理智 +{item.data.san_delta}</p> : null}
-        {typeof item.data.loss === 'number' ? <p>本次损失 {item.data.loss}</p> : null}
-        {typeof item.data.damage === 'number' ? <p>伤害 {item.data.damage}</p> : null}
-        {typeof item.data.raw_damage === 'number' && typeof item.data.after_half === 'number' ? <p>掷出 {item.data.raw_damage} · 减半后 {item.data.after_half}</p> : null}
-        {typeof item.data.note === 'string' && item.data.note ? <p>{item.data.note}</p> : null}
-        {typeof item.data.magazine_left === 'number' ? <p>弹匣剩余 {item.data.magazine_left}{typeof item.data.ammo_spent === 'number' ? ` · 本轮耗弹 ${item.data.ammo_spent}` : ''}</p> : null}
-        {typeof item.data.wasted_ammo === 'number' ? <p>换目标浪费 {item.data.wasted_ammo}</p> : null}
-        {item.data.key_connection_lost ? <p>关键连接断了。</p> : null}
-        {typeof item.data.key_connection === 'string' && item.data.key_connection ? <p>关键连接 {item.data.key_connection}</p> : null}
-        {typeof item.data.background_note === 'string' && item.data.background_note ? <p>{item.data.background_note}</p> : null}
-        {item.data.lose_next_attack ? (
-          <p>
-            {item.data.cover_penalty_on_shooter ? '找到掩体，下一次射击可半遮掩。' : '没有找到掩体。'}
-            失去 {String(item.data.attacks_lost ?? 1)} 次攻击机会。
-          </p>
-        ) : null}
-        {item.data.malfunctioned ? <p>故障停火{item.data.fault_kind ? ` · ${item.data.fault_kind === 'jam' || item.data.fault_kind === '卡壳' ? '卡壳' : item.data.fault_kind === 'dud' || item.data.fault_kind === '哑弹' ? '哑弹' : String(item.data.fault_kind)}` : ''}{typeof item.data.jam_rounds === 'number' && item.data.jam_rounds > 0 ? ` · 卡壳 ${item.data.jam_rounds} 轮` : ''}</p> : null}
-        {item.data.truncated && typeof item.data.reason === 'string' ? <p>{item.data.reason}</p> : null}
+      <div className="pl-4">
+        <div className="flex flex-wrap gap-x-5 gap-y-1">
+          {vitalsFacts(item.data).map((fact, index) => (
+            <span key={`${index}-${fact}`} className="font-title text-base tabular-nums">
+              {fact}
+            </span>
+          ))}
+        </div>
         <ManeuverNote data={item.data.maneuver} />
-        {symptomNote(item.data) ? <p>{symptomNote(item.data)}</p> : null}
-      </article>
+        {symptomNote(item.data) ? <p className="text-xs text-muted-foreground">{symptomNote(item.data)}</p> : null}
+      </div>
     )
   }
   return (
-    <article className="space-y-2 rounded-md border border-primary/40 p-3 text-sm">
-      <header>等待掷骰</header>
-      <p>
-        {item.data.goal === 'remove_symptom' && item.data.phase === 'symptom_san'
-          ? '消除症状：再做理智检定，通过才删掉这一条'
-          : item.data.goal === 'remove_symptom'
-            ? '消除症状：精神分析'
-            : item.data.phase === 'recovery'
-          ? `疗程已回复到理智 ${String(item.data.san ?? item.data.value)}，再做理智检定`
-          : item.data.phase === 'psychoanalysis'
-            ? '精神分析'
-            : item.data.kind === '幕间成长'
-              ? `幕间成长${growthNames(item.data)}`
-              : item.data.kind === '训练'
-                ? `训练${typeof item.data.skill === 'string' ? ` ${item.data.skill}` : ''}`
-              : String(item.data.kind ?? '检定')}
-        {typeof item.data.shot_index === 'number' ? ` · 第 ${item.data.shot_index + 1} 发` : ''}
-        {typeof item.data.check_index === 'number' ? ` · 第 ${item.data.check_index} 组` : ''}
-        {typeof item.data.bullets === 'number' ? ` · ${item.data.bullets} 发` : ''}
-        {item.data.phase === 'recovery' ? '' : item.data.value !== undefined ? ` · 目标值 ${String(item.data.value)}` : ''}
-        {typeof item.data.difficulty === 'string' ? ` · ${item.data.difficulty}` : ''}
-        {diceNote(item.data) ? ` · ${diceNote(item.data)}` : ''}
-        {symptomNote(item.data) ? ` · ${symptomNote(item.data)}` : ''}
-      </p>
-      <Button size="lg" disabled={busy} onClick={() => onRoll(item)}>
-        {busy ? '正在掷' : '掷骰'}
-      </Button>
+    <article className="rounded-md border border-amber-300/50 bg-amber-300/[0.06] p-4">
+      <p className="text-[0.7rem] tracking-[0.3em] text-amber-200/90">等你掷骰</p>
+      <div className="mt-2 flex flex-wrap items-center justify-between gap-3">
+        <div className="min-w-0">
+          <p className="font-title text-xl">{pendingTitle(item)}</p>
+          <p className="mt-1 text-sm text-muted-foreground">{pendingDetail(item.data)}</p>
+        </div>
+        <Button size="lg" disabled={busy} onClick={() => onRoll(item)}>
+          {busy ? '正在掷' : '掷骰'}
+        </Button>
+      </div>
     </article>
   )
 }
@@ -2140,7 +2336,7 @@ function PersonFields({
       </CheckRow>
       {allowAuto ? (
         <CheckRow checked={person.auto} onChange={(auto) => set({ auto })}>
-          对方由引擎代掷
+          对方的骰按规则代掷
         </CheckRow>
       ) : null}
     </div>
@@ -2381,7 +2577,7 @@ function ManeuverExtras({
           <Field label="吸取属性">
             <Choice label="吸取属性" value={drainChar} onChange={onDrainChar} options={['STR', 'CON', 'POW', 'DEX', 'APP'].map((item) => ({ value: item, label: item }))} />
           </Field>
-          <Field label="吸取骰" hint="例如 1D10。由规则引擎掷，页面不自己掷。">
+          <Field label="吸取骰" hint="例如 1D10。">
             <Input value={drainFormula} onChange={(event) => onDrainFormula(event.target.value)} />
           </Field>
           <CheckRow checked={drainPermanent} onChange={onDrainPermanent}>
@@ -2509,3 +2705,4 @@ function combatant(person: Person, bonus: typeof ZERO_DB = ZERO_DB): Record<stri
   if (person.bite_kind) body.bite_kind = person.bite_kind
   return body
 }
+

@@ -81,6 +81,7 @@
 - **战斗遭遇深化 D 已落地**：最小遭遇回合状态机。`backend/app/rules/encounter.py` 提供 `start_encounter` / `advance_encounter`，复用 `combat.turn_order`；存活者按敏捷 → 格斗排序，已死者被跳过。开始遭遇后会话 `encounter` 扩展为 `{ foes, notes, round, order, active_index, combatants }`，`round` 从 1 起，`active_index` 指向当前行动者。新 `kind`：`encounter_start`（无玩家骰）和 `encounter_next`（推进 / 跨轮）。`PUT /api/sessions/{id}` 合并式更新 `encounter`，不会清掉已有 round/order。`vitals` 事件会把参战者生命同步回 `encounter.combatants`，因此死者推进时会被跳过。可选直连 `POST /api/rules/combat/encounter/start|next`。跑团页在武器/敌人区新增「开始遭遇」和「下一行动者」，显示当前轮次、行动顺序与当前行动者；旧的「本轮行动顺序」仍只读预览。`kind=wait`（发作跳过）语义不变，不用来推进遭遇。正整数 `bout_rounds` 不拦 `encounter_start`/`encounter_next`。60° 几何、完整武器总表、自动装填、追逐、多敌 AI、完整怪物图鉴仍未做。自检 `scripts/check_encounter_turn.py`，并再跑 `check_weapons_foes.py`、`check_foes_c.py`、`check_combat_sanity.py`、`check_maneuver.py`、`check_act_kind.py`。提示词：`docs/战斗遭遇深化D-Cursor提示词.md`。
 - **全站体验改版 A 已落地**：壳子与大厅。顶栏改为品牌 + 居中导航 + 右侧账户入口（`AccountMenu`，侧栏里登录/注册/退出）；导航只在 `App.tsx` 的 `LINKS` 一张表里维护。大厅 `Lobby.tsx` 改成英雄区（衬线标题「旧日低语」、一个主按钮「继续调查」或「创建调查员」、次级链接、一行续玩摘要）加「调查记录」区（剧本下拉、记录行 加载 / 更多：带上剧本开跑、复制整场、只复制角色、删除；有建卡摘要时可「用刚做好的角色开跑」）。玩家界面不再出现服务状态卡、阶段、MySQL、规则目录路径、接口原文、会话 id 等开发信息；失败只给白话提示（`Friendly` 错误类 + 兜底文案）。`getHealth()` 仍在内部使用，只在连不上或规则书不齐时给一句白话提示。标题字体为思源宋体（`@fontsource/noto-serif-sc` 300/500 切片，SIL OFL），`index.css` 加 `--font-title`、`.hall-atmosphere` 极轻背景、圆角收小。其余页面只换壳，内容与间距不变（B/C 再改）。不改后端 API。提示词：`docs/阶段-全站体验改版A-壳子与大厅-Cursor提示词.md`，示意图在 `docs/ui-redesign/`。
 - **全站体验改版 B 已落地**：建卡、剧本、检索三页换成同一套视觉与玩家文案。建卡是线形四步条，门槛、幸运两次取高、来源筛选、顾问各按钮、草稿写入 `INVESTIGATOR_KEY` 都保留；职业改为左侧可搜索可滚动列表（只显示职业名与来源，不显示 id）加右侧档案；按钮改称「确认技能分配」「记入调查记录」「去开场」；技能分配被拒时只转述含中文、较短的规则原因（`friendlyReason`），其余失败用兜底白话。剧本目录区分加载中 / 空目录 / 读取失败，年代排成「一九二五年」，正文是窄栏阅读排版，「回大厅，把这篇带进调查」仍只跳 `/`，不存在的篇目显示「这篇不在目录里。」。检索结果只显示书名、标题、摘录；不显示路径、分数、`llm_note`；归纳说明默认关闭，没写成说明时说「这次只列出了原文摘录，没有写成说明。」。顾问返回的正文是模型生成内容，不由前端改写。不改后端 API，不改 `create/model.ts`，跑团页布局和文案未动（残留「建卡摘要」等说法留给 C）。提示词：`docs/阶段-全站体验改版B-建卡剧本检索-Cursor提示词.md`。
+- **全站体验改版 C 已落地**：跑团页 `Game.tsx` 改成「调查现场」。有打开的调查记录时顶部是一条状态条（调查名称、调查员与剧本、生命 / 理智 / 幸运档案格、读开场、保存备注；名称与备注收进原生 `<details>`）；没有时是「还没有打开调查记录」引导（带上刚做好的角色、回大厅、创建调查员）。`/game` 套 `App.tsx` 的 `WidePageFrame`（`max-w-6xl`），其余路由仍是 `PageFrame`（`max-w-5xl`）。宽屏左故事右行动，窄屏故事在上；故事是阅读排版，待掷卡在末尾且唯一的「掷骰」在那里。右栏分「现场」（11 个标签，默认只显示当前行动的设置）和「幕间」（成长与训练、幸运回复、习惯恐惧、经济回顾、背景与关键连接、神话书、自救、消除恐惧或躁狂、潜在疯狂时的护理疗程；经济回顾、背景、神话书选中时设置对应行动种类，面板按钮照常发原请求）。武器选择留在射击 / 近战 / 战技设置里。遭遇板只在 `encounterRound !== null` 时于同页右栏「提交行动」之下展开，只读这段调查是否已有进行中的冲突；「载入对方」与「开始这场冲突」（仍发 `encounter_start`）只在近战、射击、战技下且没有进行中的冲突时出现。叙述改写、症状与触发、「带上刚做好的角色」收进「更多」。急救、医学没有对方设置，对象是当前对方（本阶段的取舍）。`api/client.ts`、请求体、`kind` 集合、后端与规则均未改；错误统一 `friendlyError` / `friendlyReason`，玩家界面不出现引擎、接口、服务端、会话、本机、建卡摘要、模型、样例、报错原文等词。现有五个页面的三段体验改版（A 壳子与大厅、B 建卡剧本检索、C 跑团）已全部完成。提示词：`docs/阶段-全站体验改版C-跑团-Cursor提示词.md`。
 - 建卡摘要仍会写浏览器 `sessionStorage`（键 `coc-investigator-draft`），确认页还可以另存为会话。默认叙事是固定句子，结算后可附最多两条短摘录；只有请求里 `llm=true` 且配了密钥，才会让模型改写已经结算的结果。读开场不调用模型，也不检索。建卡顾问默认关闭，打开后也只写文案，不能代替技能提交。
 - 本地 `backend/.env` 在清空时备份并放回；规则引擎不靠它出目。
 
@@ -243,8 +244,9 @@ Windows / PowerShell：用 `backend\.venv\Scripts\python.exe`，不要用系统 
 - [x] **已落地 · 战斗遭遇深化 B**：步枪和 12 号霰弹、时代筛选、单发故障、`kind=reload` 装弹。自动装填和完整武器总表仍未做。提示词 `docs/战斗遭遇深化B-Cursor提示词.md`
 - [x] **已落地 · 战斗遭遇深化 C**：食尸鬼枪械减半、咬住/挣脱、妖鬼和拜亚基。遭遇状态机、60°、完整总表、自动装填仍未做。提示词 `docs/战斗遭遇深化C-Cursor提示词.md`
 - [x] **已落地 · 战斗遭遇深化 D**：遭遇回合状态机（start/next + 会话 round/order/active）。60°、完整武器总表、自动装填、追逐、多敌 AI 仍未做。提示词 `docs/战斗遭遇深化D-Cursor提示词.md`
-- [x] **已落地 · 全站体验改版 A**：新壳子（顶栏账户入口）+ 新大厅（英雄区 + 调查记录）；玩家界面去开发信息。其余页面改版仍待 B/C。提示词 `docs/阶段-全站体验改版A-壳子与大厅-Cursor提示词.md`
-- [x] **已落地 · 全站体验改版 B**：建卡四步、剧本目录与正文、规则检索收进新壳子，玩家文案去掉内部词。跑团页改版仍待 C。提示词 `docs/阶段-全站体验改版B-建卡剧本检索-Cursor提示词.md`
+- [x] **已落地 · 全站体验改版 A**：新壳子（顶栏账户入口）+ 新大厅（英雄区 + 调查记录）；玩家界面去开发信息。其余页面改版见 B、C。提示词 `docs/阶段-全站体验改版A-壳子与大厅-Cursor提示词.md`
+- [x] **已落地 · 全站体验改版 B**：建卡四步、剧本目录与正文、规则检索收进新壳子，玩家文案去掉内部词。跑团页改版见 C。提示词 `docs/阶段-全站体验改版B-建卡剧本检索-Cursor提示词.md`
+- [x] **已落地 · 全站体验改版 C**：跑团页改成调查现场（状态条、故事 / 行动两栏、待掷卡、现场 / 幕间、遭遇板、更多），清掉玩家可见的内部说法。现有五页的体验改版全部完成。提示词 `docs/阶段-全站体验改版C-跑团-Cursor提示词.md`
 
 ## 已完成（摘要）
 
@@ -283,6 +285,7 @@ Windows / PowerShell：用 `backend\.venv\Scripts\python.exe`，不要用系统 
 - **战斗遭遇深化 D（2026-10-27）**：会话 encounter 记 round/order/active_index/combatants；`kind=encounter_start` / `encounter_next` 复用 turn_order，死者跳过；跑团页可开始遭遇与下一行动者，不自动选招。60°、追逐、多敌 AI 仍未做。提示词 `docs/战斗遭遇深化D-Cursor提示词.md`
 - **全站体验改版 A（2026-12-03）**：`App.tsx` 新壳子 + `AccountMenu.tsx`；`Lobby.tsx` 重写，保留登录/会话/剧本/克隆/删除/建卡摘要开跑全部能力；衬线标题字体与大厅氛围背景；玩家界面隐藏服务状态与开发信息。不改后端 API
 - **全站体验改版 B（2026-12-03）**：`Create.tsx`、`Scenarios.tsx`、`Rules.tsx` 重排；新增 `frontend/src/lib/friendly.ts`（`friendlyError` / `friendlyReason`）；`PageIntro` 改成 kicker + 衬线标题（跑团页同样受益，布局文案未动）；`index.css` 加 `color-scheme: dark`。不改后端 API，不改 `create/model.ts`、`Game.tsx`、`Lobby.tsx`
+- **全站体验改版 C（2026-12-04）**：`Game.tsx` 重排为调查现场，玩家文案与错误提示改白话；`App.tsx` 新增 `WidePageFrame`，只有 `/game` 用 `max-w-6xl`。未改 `api/client.ts`、`create/model.ts`、后端与规则。
 
 ---
 

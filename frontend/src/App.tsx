@@ -59,6 +59,15 @@ function PageFrame() {
   )
 }
 
+/** 跑团页两栏较满，内容区稍宽；其他页面仍用 PageFrame。 */
+function WidePageFrame() {
+  return (
+    <main className="mx-auto flex w-full max-w-6xl flex-col gap-6 px-4 py-8">
+      <Outlet />
+    </main>
+  )
+}
+
 export default function App() {
   return (
     <div className="min-h-screen">
@@ -70,6 +79,8 @@ export default function App() {
           <Route path="/scenarios" element={<Scenarios />} />
           <Route path="/scenarios/:id" element={<Scenarios />} />
           <Route path="/rules" element={<Rules />} />
+        </Route>
+        <Route element={<WidePageFrame />}>
           <Route path="/game" element={<Game />} />
         </Route>
       </Routes>
